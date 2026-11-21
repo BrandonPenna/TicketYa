@@ -1,0 +1,21 @@
+server:
+  port: 8083
+
+spring:
+  application:
+    name: preferencias-service
+  mongodb:
+    # Base NoSQL propia del servicio (ver docs/arquitectura.md, sección 8)
+    uri: ${MONGODB_URI:mongodb://localhost:27017/db_preferencias}
+  data:
+    mongodb:
+      auto-index-creation: true
+
+ticketya:
+  catalogo:
+    url: ${CATALOGO_URL:http://localhost:8081}
+    timeout-ms: ${CATALOGO_TIMEOUT_MS:2000}
+  security:
+    jwt-secret: ${JWT_SECRET:change-this-in-production-change-this-in-production}
+  internal:
+    secret: ${INTERNAL_SERVICE_SECRET:change-this-internal-secret}

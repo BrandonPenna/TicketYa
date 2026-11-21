@@ -39,6 +39,12 @@ spring:
               predicates:
                 - Path=/api/reservas/**,/api/compras/**,/api/devoluciones/**,/api/accesos/**,/api/reportes/**
 
+            #Ruta a preferencias-service (MongoDB)
+            - id: preferencias-service
+              uri: ${PREFERENCIAS_URL:http://localhost:8083}
+              predicates:
+                - Path=/api/preferencias/**,/api/recomendaciones/**
+
             #Documentación OpenAPI de cada servicio (la usa el Swagger del gateway)
             - id: catalogo-docs
               uri: http://localhost:8081
@@ -54,7 +60,14 @@ spring:
               filters:
                 - StripPrefix=1
 
-#Swagger con los dos servicios en http://localhost:8080/swagger-ui.html
+            - id: preferencias-docs
+              uri: ${PREFERENCIAS_URL:http://localhost:8083}
+              predicates:
+                - Path=/preferencias/v3/api-docs
+              filters:
+                - StripPrefix=1
+
+#Swagger con los tres servicios en http://localhost:8080/swagger-ui.html
 springdoc:
   swagger-ui:
     urls:
@@ -62,3 +75,5 @@ springdoc:
         url: /catalogo/v3/api-docs
       - name: ventas-service
         url: /ventas/v3/api-docs
+      - name: preferencias-service
+        url: /preferencias/v3/api-docs

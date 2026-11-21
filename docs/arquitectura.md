@@ -9,12 +9,16 @@ graph TD
     subgraph RedInterna ["Red Interna de Microservicios"]
         Gateway -->|"/api/eventos/**<br/>/api/lugares/**"| CatService["catalogo-service<br/>(puerto 8081)"]
         Gateway -->|"/api/reservas/**<br/>/api/compras/**<br/>/api/devoluciones/**<br/>/api/accesos/**<br/>/api/reportes/**"| VenService["ventas-service<br/>(puerto 8082)"]
+        Gateway -->|"/api/preferencias/**<br/>/api/recomendaciones/**"| PrefService["preferencias-service<br/>(puerto 8083)"]
         CatService -.->|"POST /internal/eventos/{id}/cancelacion<br/>X-Internal-Token"| VenService
+        VenService -.->|"POST /internal/compras (asíncrono)<br/>X-Internal-Token"| PrefService
+        PrefService -->|"GET /api/eventos"| CatService
     end
 
-    subgraph BasesDatos ["Persistencia H2 Embebida"]
-        CatService --- DBCat["(db_catalogo)"]
-        VenService --- DBVen["(db_ventas)"]
+    subgraph BasesDatos ["Persistencia: una base por microservicio"]
+        CatService --- DBCat["(db_catalogo<br/>H2)"]
+        VenService --- DBVen["(db_ventas<br/>H2)"]
+        PrefService --- DBPref["(db_preferencias<br/>MongoDB)"]
     end
 
     subgraph Externos ["Servicios Externos Simulados"]
@@ -27,7 +31,7 @@ graph TD
 - `POST /api/auth/login` y `POST /api/auth/register` son atendidos por el Gateway.
 - El login emite un JWT firmado con `JWT_SECRET`; usuarios y hashes BCrypt se guardan en la base H2 del Gateway.
 - El Gateway valida el token, deriva de él el usuario y el rol, y propaga la identidad verificada. Los headers de identidad que pudiera enviar el cliente no son fuente de autenticación.
-- `catalogo-service` y `ventas-service` validan el JWT recibido con el mismo `JWT_SECRET`.
+- `catalogo-service`, `ventas-service` y `preferencias-service` validan el JWT recibido con el mismo `JWT_SECRET`.
 - Los servicios usan los claims del token para autorización y ownership. Las búsquedas públicas `GET` de eventos y lugares no requieren token.
 - La cancelación interna de catálogo a ventas requiere además `X-Internal-Token`, configurado mediante `INTERNAL_SERVICE_SECRET`. Esa credencial no se incluye en Postman.
 - Para ejecutar localmente, Gateway, catálogo y ventas comparten `JWT_SECRET`; catálogo y ventas comparten `INTERNAL_SERVICE_SECRET`.
@@ -195,10 +199,36 @@ erDiagram
 
 `CUPOS_SECTOR` tiene `UNIQUE(eventoId, sectorId)`: una sola fila por sector no numerado de cada evento.
 
+### 3.0 preferencias-service (MongoDB, `db_preferencias`)
+
+```mermaid
+erDiagram
+    PREFERENCIAS {
+        String _id PK "clienteId (sub del JWT)"
+        String[] tiposEvento
+        String[] artistasFavoritos "indexado"
+        String ciudad "indexado"
+        DateTime actualizadoEn
+    }
+
+    HISTORIAL_COMPRAS {
+        ObjectId _id PK
+        String clienteId UK "UNIQUE(clienteId, eventoId)"
+        Long eventoId UK
+        DateTime fechaCompra
+    }
+```
+
+Son dos colecciones de documentos sin relación física entre sí: se vinculan por `clienteId`. Las listas
+(`tiposEvento`, `artistasFavoritos`) van embebidas en el documento del cliente, sin tablas intermedias.
+
 ### 3.1 Separación por Base de Datos, Relaciones Lógicas entre Servicios y Datos Solapados
 
 - **Tablas de `catalogo-service` (`db_catalogo`):** `LUGARES`, `SECTORES`, `EVENTOS` (junto con su colección `evento_participantes`) y `EVENTO_PRECIOS_SECTORES`.
 - **Tablas de `ventas-service` (`db_ventas`):** `RESERVAS`, `ENTRADAS`, `COMPRAS`, `DEVOLUCIONES` y `CUPOS_SECTOR`.
+- **Colecciones de `preferencias-service` (`db_preferencias`, MongoDB):** `preferencias` e `historial_compras`.
+- **Relaciones lógicas de preferencias:** `historial_compras.eventoId` referencia a `EVENTOS` de catálogo y `clienteId` es el usuario del Gateway. Los datos del evento (nombre, fecha, ciudad) **no** se copian: se piden a catálogo al armar la recomendación, así nunca se sugiere un evento con datos viejos o ya cancelado.
+- **Dato solapado:** `historial_compras` es una proyección mínima de `COMPRAS` de ventas (solo cliente y evento). La fuente de verdad sigue siendo ventas; la copia se mantiene con consistencia eventual (sección 8.3).
 - **Relaciones lógicas entre microservicios (sin FK física):** `ventas-service` referencia a las entidades de `catalogo-service` únicamente mediante sus identificadores (`eventoId` y `sectorId` en `RESERVAS`, `ENTRADAS`, `COMPRAS` y `CUPOS_SECTOR`), manteniendo desacoplados los esquemas relacionales de cada microservicio.
 - **Entidades y datos solapados / desnormalizados entre bases:**
   - `RESERVAS.fechaEvento`: al crear una reserva temporal, `ventas-service` consulta el evento en `catalogo-service` y almacena una copia de `fechaHora` del evento en `fechaEvento`. Esto permite validar localmente la regla de negocio de devoluciones (hasta 72 horas antes del evento) sin depender de una llamada adicional a catálogo en el flujo de devolución.
@@ -363,3 +393,95 @@ Las entradas ya vendidas se mantienen; si el evento no vuelve a publicarse, se c
 
 Pruebas: `EventoServiceCancelacionTest.suspenderYReactivarEventoTest`, `noSePuedeSuspenderUnBorradorTest` y
 `VentasServiceTest.reservaEnEventoSuspendidoTest`.
+
+
+---
+
+## 8. Preferencias y Recomendaciones con MongoDB (Req. 10)
+
+### 8.1 Por qué MongoDB y para qué datos
+
+La consigna pide al menos una base NoSQL. La usamos en `preferencias-service`, que guarda **las preferencias de
+cada cliente** y **el historial de compras** que alimenta las recomendaciones.
+
+| Necesidad | Por qué encaja MongoDB |
+|---|---|
+| Las preferencias de un cliente son listas (tipos, artistas) | Se guardan **embebidas** en un solo documento. En SQL harían falta dos tablas intermedias y JOINs para leer algo que siempre se lee entero. |
+| El esquema va a crecer (géneros, rango de precios, horarios...) | Los documentos no necesitan migraciones: un campo nuevo simplemente aparece. |
+| "Quienes compraron X también compraron Y" | Se resuelve con el **aggregation pipeline** (`$match` → `$group` → `$sort`) sobre `historial_compras`, dentro de la base. |
+| Avisar a los fans de un artista en su ciudad (Req. 11) | Índices sobre `artistasFavoritos` (índice multikey sobre el array) y `ciudad`. |
+| No hace falta transacción con otras entidades | Cada escritura toca un solo documento, que en MongoDB es atómica. |
+
+Lo que **no** pusimos en MongoDB: las reservas, entradas y compras siguen en una base relacional (ventas), porque ahí
+sí necesitamos transacciones ACID, `UNIQUE` y `SELECT ... FOR UPDATE` para impedir la doble venta (sección 4).
+
+### 8.2 Cómo se calcula la recomendación (versión simplificada)
+
+`GET /api/recomendaciones` suma puntos a cada evento candidato:
+
+| Fuente | Puntos |
+|---|---|
+| Otros clientes que compraron alguno de mis mismos eventos también compraron este | +3 por cada cliente |
+| Participa un artista favorito | +3 |
+| Es de un tipo de evento que elegí | +1 |
+| Es en mi ciudad | +1 |
+
+Solo se devuelven eventos **PUBLICADOS y futuros** que el cliente todavía no compró, ordenados por puntaje y luego
+por fecha. Cada resultado trae los `motivos`, para que el cliente entienda por qué se le sugiere. Si el cliente no tiene
+historial ni preferencias, se devuelven los próximos eventos (de su ciudad si la cargó).
+
+`GET /api/recomendaciones/eventos/{id}` es la versión pública de "quienes compraron este evento también compraron...".
+
+**Simplificaciones (permitidas por la consigna):** los pesos son fijos y se calculan en cada pedido; no hay un modelo
+de machine learning ni un proceso batch. Para el volumen del TP la agregación tarda milisegundos. Con más datos, el
+paso natural sería precalcular las co-compras periódicamente y guardarlas en otra colección.
+
+### 8.3 Cómo llega el historial: comunicación asíncrona y consistencia eventual
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cliente
+    participant Ventas as ventas-service
+    participant DBV as db_ventas (H2)
+    participant Pref as preferencias-service
+    participant Mongo as db_preferencias (MongoDB)
+
+    Cliente->>Ventas: POST /api/compras/confirmar
+    Ventas->>DBV: Guardar compra y entradas (transacción)
+    Ventas-->>Cliente: 200 OK con QR
+    Note over Ventas: AFTER_COMMIT, en otro hilo (@Async)
+    Ventas-)Pref: POST /internal/compras {clienteId, eventoId}
+    Pref->>Mongo: insert historial_compras (UNIQUE clienteId+eventoId)
+    alt preferencias caído
+        Ventas->>Ventas: log [HISTORIAL_COMPRA_FALLIDO], la compra no se ve afectada
+    end
+```
+
+- **Fire-and-forget:** `VentasServices.confirmarCompra` publica un `CompraConfirmadaEvent`. `HistorialComprasListener`
+  lo procesa con `@TransactionalEventListener(AFTER_COMMIT)` y `@Async`: solo avisa si la compra quedó guardada, y el
+  cliente no espera a preferencias para recibir sus entradas.
+- **Consistencia eventual:** el historial puede atrasarse unos milisegundos, o perderse un aviso si preferencias está
+  caído. Es aceptable porque es un dato secundario: la compra (fuente de verdad) vive en ventas con consistencia fuerte.
+- **Idempotencia:** el índice único `(clienteId, eventoId)` hace que un aviso repetido no duplique el historial
+  (responde `200` en lugar de `201`). Eso permite agregar reintentos más adelante sin riesgo.
+- **Timeouts:** las llamadas ventas → preferencias y preferencias → catálogo tienen un timeout de 2 s. Si catálogo no
+  responde, las recomendaciones salen con los eventos que se pudieron obtener, en lugar de fallar.
+- El `X-Correlation-Id` viaja dentro del evento, porque el listener corre en otro hilo y no tiene el MDC del request.
+
+### 8.4 Cómo se prueba
+
+Las pruebas de `preferencias-service` usan un **MongoDB real** levantado con Testcontainers (`mongo:7`); el catálogo se
+simula. Si Docker no está corriendo, se saltean en vez de fallar.
+
+| Test | Qué verifica |
+|---|---|
+| `RecomendacionServiceTest.recomiendaLoQueCompraronOtrosClientesConMisMismosEventos` | La agregación ordena por clientes en común y excluye lo ya comprado |
+| `RecomendacionServiceTest.usaPreferenciasYNoRecomiendaEventosCanceladosNiPasados` | Puntaje por artista, tipo y ciudad; filtra cancelados y pasados |
+| `RecomendacionServiceTest.siCatalogoNoRespondeDevuelveListaVaciaSinFallar` | Fallback cuando catálogo no responde |
+| `RecomendacionServiceTest.tambienCompraronParaUnEvento` | "También compraron" público |
+| `RecomendacionServiceTest.registrarDosVecesLaMismaCompraNoDuplicaElHistorial` | Idempotencia del aviso de ventas |
+| `RecomendacionServiceTest.interesadosEnArtistaSinDistinguirMayusculas` | Búsqueda de fans por artista y ciudad |
+| `PreferenciasServiceApplicationTests.soloElClientePuedeUsarPreferenciasYRecomendaciones` | 403 para ORGANIZADOR, ADMIN y PERSONAL_ACCESO |
+| `PreferenciasServiceApplicationTests.endpointInternoExigeCredencialYEsIdempotente` | `/internal/**` exige `X-Internal-Token` |
+| `VentasServiceTest.compraConPagoAprobadoTest` / `reintentoDePagoNoCobraDosVecesTest` | Ventas publica el evento al comprar, y no lo repite en un reintento |

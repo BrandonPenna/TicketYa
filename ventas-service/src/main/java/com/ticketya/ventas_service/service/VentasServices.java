@@ -1,5 +1,10 @@
 package com.ticketya.ventas_service.service;
 
+import com.ticketya.ventas_service.config.TrazabilidadHttpFilter;
+import com.ticketya.ventas_service.event.CompraConfirmadaEvent;
+import org.slf4j.MDC;
+import org.springframework.context.ApplicationEventPublisher;
+
 import com.ticketya.ventas_service.dto.AsientoPedidoDTO;
 import com.ticketya.ventas_service.dto.CancelacionEventoResultadoDTO;
 import com.ticketya.ventas_service.dto.ConfirmarCompraDTO;
@@ -54,6 +59,7 @@ public class VentasServices {
     private final DevolucionRepository devolucionRepository;
     private final CupoSectorRepository cupoSectorRepository;
     private final CupoSectorInicializador cupoSectorInicializador;
+    private final ApplicationEventPublisher eventPublisher;
 
     // 1. Crear reserva temporal por 10 minutos.
     // Evita la doble venta con reglas en la base de datos (funcionan aunque haya varias instancias):
@@ -190,7 +196,14 @@ public class VentasServices {
             compra.getEntradas().add(entrada);
         }
         reservaRepository.save(reserva);
-        return compraRepository.save(compra);
+        Compra guardada = compraRepository.save(compra);
+
+        // Avisa a preferencias-service para el historial de recomendaciones. Se envía después del commit
+        // y en otro hilo (ver HistorialComprasListener), así una falla allá no afecta la compra.
+        eventPublisher.publishEvent(new CompraConfirmadaEvent(
+                guardada.getId(), clienteId, guardada.getEventoId(), guardada.getFechaCompra(),
+                MDC.get(TrazabilidadHttpFilter.CORRELATION_ID_MDC_KEY)));
+        return guardada;
     }
     // 3. Tarea programada cada 1 minuto para liberar reservas vencidas (Flujo B del diagrama de secuencia)
     @Scheduled(fixedRate = 60000)

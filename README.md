@@ -6,7 +6,7 @@
 
 ## Arquitectura del Sistema
 
-El sistema está diseñado bajo una arquitectura de microservicios con Spring Boot 3, API Gateway y persistencia relacional independiente por servicio (H2 file-based).
+El sistema está diseñado bajo una arquitectura de microservicios con Spring Boot, API Gateway y una base de datos por servicio: H2 relacional en catálogo y ventas, y MongoDB (NoSQL) en preferencias.
 
 ```mermaid
 graph TD
@@ -15,12 +15,15 @@ graph TD
     subgraph RedInterna ["Red Interna de Microservicios"]
         Gateway -->|"/api/eventos/**, /api/lugares/**"| CatService["catalogo-service (puerto 8081)"]
         Gateway -->|"/api/reservas/**, /api/compras/**, /api/devoluciones/**"| VenService["ventas-service (puerto 8082)"]
+        Gateway -->|"/api/preferencias/**, /api/recomendaciones/**"| PrefService["preferencias-service (puerto 8083)"]
         CatService -.->|"POST /internal/eventos/{id}/cancelacion"| VenService
+        VenService -.->|"POST /internal/compras (asíncrono)"| PrefService
     end
 
     subgraph BasesDatos ["Persistencia H2 Embebida"]
         CatService --- DBCat["(db_catalogo)"]
         VenService --- DBVen["(db_ventas)"]
+        PrefService --- DBPref["(db_preferencias - MongoDB)"]
     end
 
     subgraph Externos ["Servicios Externos Simulados"]
@@ -37,6 +40,7 @@ graph TD
 | **api-gateway** | `8080` | Punto de entrada único, ruteo y validación de headers |
 | **catalogo-service** | `8081` | Lugares, Sectores, Eventos y búsqueda multicriterio |
 | **ventas-service** | `8082` | Reservas temporales (10 min), concurrencia, pagos, devoluciones y QR |
+| **preferencias-service** | `8083` | Preferencias de clientes y recomendaciones (MongoDB) |
 
 ---
 
@@ -45,6 +49,7 @@ graph TD
 ### Requisitos
 * Java 17 o superior.
 * Git.
+* Docker (para MongoDB y para las pruebas de preferencias-service).
 
 ### Levantar los servicios (en terminales separadas)
 
@@ -60,7 +65,19 @@ cd ventas-service
 .\mvnw spring-boot:run
 ```
 
-3. **API Gateway:**
+3. **MongoDB** (lo usa preferencias-service):
+```powershell
+docker run -d --name ticketya-mongo -p 27017:27017 mongo:7
+```
+Las veces siguientes alcanza con `docker start ticketya-mongo`.
+
+4. **Preferencias Service:**
+```powershell
+cd preferencias-service
+.\mvnw spring-boot:run
+```
+
+5. **API Gateway:**
 ```powershell
 cd api-gateway
 .\mvnw spring-boot:run

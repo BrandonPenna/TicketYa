@@ -25,12 +25,12 @@ no se permite registrarse como `ADMIN` ni `PERSONAL_ACCESO`.
 
 | Rol | Permisos principales |
 |---|---|
-| `CLIENTE` | Reservas, compras y solicitud de devolución |
+| `CLIENTE` | Reservas, compras, solicitud de devolución, preferencias y recomendaciones |
 | `ORGANIZADOR` | Crear lugares y eventos, publicar sus eventos y consultar reportes propios |
 | `ADMIN` | Gestión administrativa, resolver devoluciones y consultar reportes |
 | `PERSONAL_ACCESO` | Validar códigos QR |
 
-Las consultas `GET /api/eventos/**` y `GET /api/lugares/**` son públicas.
+Las consultas `GET /api/eventos/**`, `GET /api/lugares/**` y `GET /api/recomendaciones/eventos/{id}` son públicas.
 Las rutas protegidas responden `401` si falta el token o es inválido/vencido, y `403`
 si el usuario autenticado no tiene el rol o la propiedad requerida. La identidad se toma
 del token: no enviar `X-User-Id` ni `X-User-Role`.
@@ -44,7 +44,7 @@ Usuarios semilla para desarrollo:
 | `admin-1` | `admin123` | `ADMIN` |
 | `acceso-1` | `acceso123` | `PERSONAL_ACCESO` |
 
-El Gateway y ambos servicios deben compartir el mismo `JWT_SECRET`. Catálogo y ventas
+El Gateway y los servicios deben compartir el mismo `JWT_SECRET`. Catálogo, ventas y preferencias
 deben compartir `INTERNAL_SERVICE_SECRET` para la comunicación interna.
 
 Los errores se devuelven en formato **ProblemDetail** (RFC 9457):
@@ -246,3 +246,60 @@ Response `200`:
 ```json
 { "eventoId": 1, "reservasCanceladas": 1, "entradasReintegradas": 3, "clientesNotificados": 2 }
 ```
+
+
+---
+
+## preferencias-service (puerto 8083, MongoDB)
+
+| Método | Ruta | Parámetros | Respuestas |
+|---|---|---|---|
+| GET | `/api/preferencias` | `CLIENTE`; el cliente sale del JWT | 200, 401, 403 |
+| PUT | `/api/preferencias` | `CLIENTE`; body `PreferenciaDTO` (reemplaza las anteriores) | 200, 400, 401, 403 |
+| GET | `/api/recomendaciones` | `CLIENTE`; `limite` (1 a 50, por defecto 10) | 200, 401, 403 |
+| GET | `/api/recomendaciones/eventos/{eventoId}` | Público; `limite` (por defecto 5) | 200 |
+| POST | `/internal/compras` | Interno (lo llama ventas); requiere `X-Internal-Token` | 201 (nueva), 200 (ya estaba), 400, 401 |
+| GET | `/internal/preferencias/interesados` | Interno; `artista` y `ciudad` (opcional) | 200, 401 |
+
+### Guardar preferencias - `PUT /api/preferencias`
+
+Request (`Authorization: Bearer <token de CLIENTE>`):
+```json
+{ "tiposEvento": ["RECITAL", "DEPORTE"], "artistasFavoritos": ["Los Piojos"], "ciudad": "Tandil" }
+```
+Response `200`:
+```json
+{ "tiposEvento": ["RECITAL", "DEPORTE"], "artistasFavoritos": ["Los Piojos"], "ciudad": "Tandil", "actualizadoEn": "2026-11-21T10:34:04" }
+```
+Tipos válidos: `RECITAL`, `TEATRO`, `DEPORTE`, `CONFERENCIA`, `FESTIVAL`, `OTRO`. Otro valor responde `400`.
+Los favoritos repetidos o vacíos se descartan.
+
+### Ver recomendaciones - `GET /api/recomendaciones?limite=10`
+
+Response `200` (ordenado de mayor a menor puntaje):
+```json
+[
+  {
+    "eventoId": 5, "nombre": "Festival Rock", "tipo": "FESTIVAL", "fechaHora": "2026-12-20T21:00:00",
+    "lugar": "Estadio", "ciudad": "Tandil", "precioDesde": 1000.0, "participantes": ["Banda B"],
+    "puntaje": 10,
+    "motivos": [
+      "2 clientes que compraron tus mismos eventos también eligieron este",
+      "Participa Banda B, uno de tus artistas favoritos",
+      "Es en tu ciudad (Tandil)"
+    ]
+  }
+]
+```
+
+### También compraron - `GET /api/recomendaciones/eventos/{eventoId}`
+
+Response `200`: misma forma que el anterior; `puntaje` es la cantidad de clientes en común.
+
+### Registrar compra (interno) - `POST /internal/compras`
+
+Lo envía `ventas-service` cuando se confirma una compra, sin pasar por el Gateway.
+```json
+{ "clienteId": "cliente-1", "eventoId": 1, "fechaCompra": "2026-11-21T10:34:02" }
+```
+Response `201` `{ "registrada": true }`, o `200` `{ "registrada": false }` si ese cliente ya tenía ese evento en su historial.

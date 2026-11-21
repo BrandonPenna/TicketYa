@@ -10,7 +10,9 @@ import com.ticketya.api_gateway.security.Usuario;
 import static org.assertj.core.api.Assertions.assertThat;
 import com.ticketya.api_gateway.security.UsuarioRepository;
 import org.junit.jupiter.api.BeforeEach;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -118,6 +120,35 @@ class ApiGatewayApplicationTests {
 						.contentType(MediaType.APPLICATION_JSON)
 						.content("{}"))
 				.andExpect(status().isForbidden());
+	}
+
+	@Test
+	void organizadorNoPuedeVerRecomendacionesDeClienteTest() throws Exception {
+		String login = mockMvc.perform(post("/api/auth/login")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"username\":\"org-1\",\"password\":\"organizador123\"}"))
+				.andExpect(status().isOk())
+				.andReturn()
+				.getResponse()
+				.getContentAsString();
+
+		String token = login.substring(login.indexOf("\"token\":\"") + 9, login.indexOf("\"", login.indexOf("\"token\":\"") + 9));
+
+		mockMvc.perform(get("/api/recomendaciones")
+						.header("Authorization", "Bearer " + token))
+				.andExpect(status().isForbidden());
+
+		mockMvc.perform(put("/api/preferencias")
+						.header("Authorization", "Bearer " + token)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{}"))
+				.andExpect(status().isForbidden());
+	}
+
+	@Test
+	void preferenciasSinTokenRechazaTest() throws Exception {
+		mockMvc.perform(get("/api/preferencias"))
+				.andExpect(status().isUnauthorized());
 	}
 
 	@Test

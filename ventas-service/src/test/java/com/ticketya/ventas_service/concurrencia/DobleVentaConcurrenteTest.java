@@ -50,6 +50,7 @@ class DobleVentaConcurrenteTest {
     @Autowired private CupoSectorRepository cupoSectorRepository;
 
     @MockitoBean private CatalogoClient catalogoClient;
+    @MockitoBean private com.ticketya.ventas_service.client.PreferenciasClient preferenciasClient;
 
     @BeforeEach
     void preparar() {

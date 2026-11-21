@@ -38,9 +38,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 || path.startsWith("/v3/")
                 || path.startsWith("/catalogo/v3/")
                 || path.startsWith("/ventas/v3/")
+                || path.startsWith("/preferencias/v3/")
                 || ("GET".equals(method) && (
                 path.startsWith("/api/eventos")
-                        || path.startsWith("/api/lugares")));
+                        || path.startsWith("/api/lugares")
+                        || path.startsWith("/api/recomendaciones/eventos/")));
     }
 
     @Override
@@ -100,6 +102,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
         if (path.startsWith("/api/reservas")
                 || path.startsWith("/api/compras")
+                || path.startsWith("/api/preferencias")
+                || path.startsWith("/api/recomendaciones")
                 || (path.startsWith("/api/devoluciones") && "POST".equals(method))) {
             return "CLIENTE".equals(role);
         }

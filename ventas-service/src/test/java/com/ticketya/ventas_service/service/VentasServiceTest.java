@@ -14,6 +14,7 @@ import com.ticketya.ventas_service.dto.ValidarQrResponseDTO;
 import com.ticketya.ventas_service.model.*;
 import com.ticketya.ventas_service.repository.*;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -45,6 +46,7 @@ class VentasServiceTest {
     @Mock private DevolucionRepository devolucionRepository;
     @Mock private CupoSectorRepository cupoSectorRepository;
     @Mock private CupoSectorInicializador cupoSectorInicializador;
+    @Mock private ApplicationEventPublisher eventPublisher;
 
     @InjectMocks
     private VentasServices ventasService;
@@ -75,6 +77,9 @@ class VentasServiceTest {
         assertTrue(entrada.getCodigoQR().startsWith("QR-"));
         assertEquals("PAY-123", compra.getTransaccionExternaId());
         assertSame(compra, entrada.getCompra());
+        // Se avisa la compra a preferencias-service (historial para recomendaciones)
+        verify(eventPublisher).publishEvent(argThat((Object e) -> e instanceof com.ticketya.ventas_service.event.CompraConfirmadaEvent c
+                && "cliente-1".equals(c.clienteId())));
     }
 
     // Verifica que un pago rechazado produzca un error 402, cancele la reserva y sus entradas,
@@ -210,6 +215,8 @@ class VentasServiceTest {
 
         assertSame(existente, compra);
         verifyNoInteractions(pasarelaPagosMockService);
+        // El reintento no vuelve a avisar la compra
+        verifyNoInteractions(eventPublisher);
     }
 
     @Test
