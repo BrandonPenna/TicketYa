@@ -70,6 +70,7 @@ class DobleVentaConcurrenteTest {
 
         assertEquals(1, r.exitos.get(), "Solo una reserva del asiento debe ser exitosa");
         assertEquals(CLIENTES - 1, r.rechazos.get());
+        assertEquals(0, r.errores.get(), "Los demás deben ser rechazados por el lugar ocupado, no por otro error");
         assertEquals(1, entradaRepository.findOcupadasSector(EVENTO, PLATEA,
                 List.of(EstadoEntrada.RESERVADA, EstadoEntrada.VENDIDA)).size());
     }
@@ -82,6 +83,8 @@ class DobleVentaConcurrenteTest {
         Resultado r = ejecutarEnParalelo(() -> pedidoCampo(1));
 
         assertEquals(1, r.exitos.get(), "Solo un cliente debe obtener el último lugar");
+        assertEquals(CLIENTES - 1, r.rechazos.get());
+        assertEquals(0, r.errores.get(), "Los demás deben ser rechazados por falta de lugar, no por otro error (ej. pool agotado)");
         CupoSector cupo = cupoSectorRepository.findAll().get(0);
         assertEquals(5, cupo.getOcupados());
     }
@@ -127,7 +130,9 @@ class DobleVentaConcurrenteTest {
 
     // ---------------------------------------------------------------------------------
 
-    private record Resultado(AtomicInteger exitos, AtomicInteger rechazos) {}
+    // rechazos: el lugar ya estaba tomado (409 o UNIQUE de la base). errores: cualquier otra falla,
+    // por ejemplo quedarse sin conexiones del pool. Un error no es una venta evitada: es un bug.
+    private record Resultado(AtomicInteger exitos, AtomicInteger rechazos, AtomicInteger errores) {}
 
     private Resultado ejecutarEnParalelo(Supplier<ReservaCreateDTO> pedido) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(CLIENTES);
@@ -135,6 +140,7 @@ class DobleVentaConcurrenteTest {
         CountDownLatch largada = new CountDownLatch(1);
         AtomicInteger exitos = new AtomicInteger();
         AtomicInteger rechazos = new AtomicInteger();
+        AtomicInteger errores = new AtomicInteger();
         List<Future<?>> futuros = new ArrayList<>();
 
         for (int i = 0; i < CLIENTES; i++) {
@@ -145,8 +151,12 @@ class DobleVentaConcurrenteTest {
                 try {
                     ventas.crearReservaTemporal(pedido.get(), "cliente-" + n);
                     exitos.incrementAndGet();
-                } catch (Exception e) {
+                } catch (org.springframework.web.server.ResponseStatusException e) {
+                    if (e.getStatusCode().value() == 409) rechazos.incrementAndGet(); else errores.incrementAndGet();
+                } catch (org.springframework.dao.DataIntegrityViolationException e) {
                     rechazos.incrementAndGet();
+                } catch (Exception e) {
+                    errores.incrementAndGet();
                 }
                 return null;
             }));
@@ -155,7 +165,7 @@ class DobleVentaConcurrenteTest {
         largada.countDown();
         for (Future<?> f : futuros) f.get(60, TimeUnit.SECONDS);
         pool.shutdown();
-        return new Resultado(exitos, rechazos);
+        return new Resultado(exitos, rechazos, errores);
     }
 
     private ReservaCreateDTO pedidoNumerado(int fila, int asiento) {

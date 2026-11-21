@@ -1,0 +1,126 @@
+# Levanta TicketYa completo: 3 PostgreSQL + 1 MongoDB + 3 microservicios + API Gateway.
+#   docker compose up --build
+# Entrada única: http://localhost:8080 (Swagger en http://localhost:8080/swagger-ui.html)
+
+x-secretos: &secretos
+  # Valores de desarrollo. Se pueden sobreescribir con un archivo .env junto a este compose.
+  JWT_SECRET: ${JWT_SECRET:-ticketya-jwt-clave-secreta-de-al-menos-32-caracteres}
+  INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-ticketya-interno-clave-secreta-de-al-menos-32-caracteres}
+
+x-jpa-postgres: &jpa-postgres
+  SPRING_DATASOURCE_USERNAME: ticketya
+  SPRING_DATASOURCE_PASSWORD: ticketya
+  SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+  SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+  SPRING_JPA_SHOW_SQL: "false"
+  SPRING_H2_CONSOLE_ENABLED: "false"
+
+x-postgres: &postgres
+  image: postgres:16-alpine
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U ticketya"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+
+services:
+
+  # ---------------- Bases de datos (una por microservicio, cada una en su contenedor) ----------------
+
+  db-gateway:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: db_gateway
+      POSTGRES_USER: ticketya
+      POSTGRES_PASSWORD: ticketya
+    volumes:
+      - db-gateway-data:/var/lib/postgresql/data
+
+  db-catalogo:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: db_catalogo
+      POSTGRES_USER: ticketya
+      POSTGRES_PASSWORD: ticketya
+    volumes:
+      - db-catalogo-data:/var/lib/postgresql/data
+
+  db-ventas:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: db_ventas
+      POSTGRES_USER: ticketya
+      POSTGRES_PASSWORD: ticketya
+    volumes:
+      - db-ventas-data:/var/lib/postgresql/data
+
+  db-preferencias:
+    image: mongo:7
+    volumes:
+      - db-preferencias-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------------- Microservicios (no publican puertos: se entra solo por el gateway) ----------------
+
+  catalogo-service:
+    build: ./catalogo-service
+    environment:
+      <<: [*secretos, *jpa-postgres]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db-catalogo:5432/db_catalogo
+      VENTAS_URL: http://ventas-service:8082
+    depends_on:
+      db-catalogo:
+        condition: service_healthy
+
+  ventas-service:
+    build: ./ventas-service
+    environment:
+      <<: [*secretos, *jpa-postgres]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db-ventas:5432/db_ventas
+      CATALOGO_URL: http://catalogo-service:8081
+      PREFERENCIAS_URL: http://preferencias-service:8083
+    depends_on:
+      db-ventas:
+        condition: service_healthy
+
+  preferencias-service:
+    build: ./preferencias-service
+    environment:
+      <<: *secretos
+      MONGODB_URI: mongodb://db-preferencias:27017/db_preferencias
+      CATALOGO_URL: http://catalogo-service:8081
+    depends_on:
+      db-preferencias:
+        condition: service_healthy
+
+  # ---------------- Punto de entrada único ----------------
+
+  api-gateway:
+    build: ./api-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      <<: [*secretos, *jpa-postgres]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db-gateway:5432/db_gateway
+      CATALOGO_URL: http://catalogo-service:8081
+      VENTAS_URL: http://ventas-service:8082
+      PREFERENCIAS_URL: http://preferencias-service:8083
+    depends_on:
+      db-gateway:
+        condition: service_healthy
+      catalogo-service:
+        condition: service_started
+      ventas-service:
+        condition: service_started
+      preferencias-service:
+        condition: service_started
+
+volumes:
+  db-gateway-data:
+  db-catalogo-data:
+  db-ventas-data:
+  db-preferencias-data:

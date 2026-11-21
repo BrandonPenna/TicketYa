@@ -4,6 +4,7 @@ import com.ticketya.ventas_service.config.TrazabilidadHttpFilter;
 import com.ticketya.ventas_service.event.CompraConfirmadaEvent;
 import org.slf4j.MDC;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.ticketya.ventas_service.dto.AsientoPedidoDTO;
 import com.ticketya.ventas_service.dto.CancelacionEventoResultadoDTO;
@@ -60,12 +61,18 @@ public class VentasServices {
     private final CupoSectorRepository cupoSectorRepository;
     private final CupoSectorInicializador cupoSectorInicializador;
     private final ApplicationEventPublisher eventPublisher;
+    private final TransactionTemplate transactionTemplate;
 
     // 1. Crear reserva temporal por 10 minutos.
     // Evita la doble venta con reglas en la base de datos (funcionan aunque haya varias instancias):
     //  - Numerado: UNIQUE sobre entradas.clave_asiento ("evento-sector-fila-asiento").
     //  - No numerado: SELECT ... FOR UPDATE sobre la fila de cupo del sector.
-    @Transactional
+    //
+    // Este método NO abre la transacción al principio, a propósito:
+    //  - La consulta a catálogo (HTTP) se hace sin tener tomada una conexión a la base.
+    //  - La fila de cupo se crea en su propia transacción ANTES de abrir la de la reserva. Si se creara adentro
+    //    (REQUIRES_NEW), cada pedido necesitaría 2 conexiones a la vez y, con muchos compradores simultáneos,
+    //    el pool se agota y todos quedan esperando (lo vimos con 30 pedidos al mismo sector en PostgreSQL).
     public Reserva crearReservaTemporal(ReservaCreateDTO dto, String clienteId) {
 
         if (dto.getAsientos() == null || dto.getAsientos().isEmpty()) {
@@ -76,6 +83,17 @@ public class VentasServices {
         if (evento.getEstado() != null && !"PUBLICADO".equals(evento.getEstado())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "El evento no está disponible para la venta");
         }
+        if (Boolean.FALSE.equals(dto.getEsNumerado())) {
+            if (dto.getCapacidadMaximaSector() == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Falta la capacidad máxima del sector");
+            }
+            cupoSectorInicializador.crearSiNoExiste(dto.getEventoId(), dto.getSectorId(), dto.getCapacidadMaximaSector());
+        }
+
+        return transactionTemplate.execute(estado -> reservarEnTransaccion(dto, clienteId, evento));
+    }
+
+    private Reserva reservarEnTransaccion(ReservaCreateDTO dto, String clienteId, EventoCatalogoDTO evento) {
         // Validar límite de entradas por cliente para un mismo evento (Req. 4)
         long actualesCliente = entradaRepository.countEntradasActivasClienteEnEvento(
                 dto.getEventoId(), clienteId, ESTADOS_OCUPADOS);
@@ -86,10 +104,6 @@ public class VentasServices {
         // Si el sector NO es numerado, bloqueamos la fila de cupo del sector y validamos la capacidad.
         // Como la fila existe, el FOR UPDATE sí serializa a los compradores concurrentes.
         if (Boolean.FALSE.equals(dto.getEsNumerado())) {
-            if (dto.getCapacidadMaximaSector() == null) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Falta la capacidad máxima del sector");
-            }
-            cupoSectorInicializador.crearSiNoExiste(dto.getEventoId(), dto.getSectorId(), dto.getCapacidadMaximaSector());
             CupoSector cupo = cupoSectorRepository.findForUpdate(dto.getEventoId(), dto.getSectorId())
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se encontró el cupo del sector"));
             if (cupo.disponibles() < dto.getAsientos().size()) {

@@ -15,9 +15,10 @@ graph TD
         PrefService -->|"GET /api/eventos"| CatService
     end
 
-    subgraph BasesDatos ["Persistencia: una base por microservicio"]
-        CatService --- DBCat["(db_catalogo<br/>H2)"]
-        VenService --- DBVen["(db_ventas<br/>H2)"]
+    subgraph BasesDatos ["Persistencia: una base por microservicio, cada una en su contenedor"]
+        Gateway --- DBGw["(db_gateway<br/>PostgreSQL)"]
+        CatService --- DBCat["(db_catalogo<br/>PostgreSQL)"]
+        VenService --- DBVen["(db_ventas<br/>PostgreSQL)"]
         PrefService --- DBPref["(db_preferencias<br/>MongoDB)"]
     end
 
@@ -265,6 +266,14 @@ Lo comprobamos con un test: de 20 pedidos simultáneos de la fila 1 asiento 1, *
 - Hay una fila por (evento, sector) en `cupos_sector` con `capacidad` y `ocupados`.
 - La crea `CupoSectorInicializador` la primera vez que alguien compra en ese sector, en una transacción propia.
   Si dos la quieren crear a la vez, el `UNIQUE(evento_id, sector_id)` deja una sola.
+- Se crea **antes** de abrir la transacción de la reserva y con un `EntityManager` propio que se cierra enseguida.
+  Al probar con PostgreSQL en Docker encontramos dos problemas que en H2 no aparecían:
+  1. **Pool agotado:** si la fila se creaba con `REQUIRES_NEW` *dentro* de la transacción de la reserva, cada pedido
+     necesitaba 2 conexiones a la vez. Con 30 compradores simultáneos y un pool de 10, todos quedaban esperando y
+     fallaban a los 30 s.
+  2. **Doble venta:** el pedido que creaba la fila la dejaba cargada en el `EntityManager` del request (open-in-view).
+     Si otro comprador tomaba el lugar primero, el `SELECT ... FOR UPDATE` le devolvía igual su copia vieja
+     (`ocupados = 0`) y un Campo de capacidad 1 llegaba a vender 2 lugares.
 - Al reservar se hace `SELECT ... FOR UPDATE` sobre esa fila. **Como la fila existe**, el bloqueo sí funciona: el
   segundo comprador espera a que termine el primero y ve el valor actualizado de `ocupados`.
 - Si no alcanzan los lugares, responde **409**. Al liberar, se descuenta de `ocupados`.
@@ -297,7 +306,17 @@ vez (`CountDownLatch`). Solo se simula el catálogo, que es otro microservicio.
 | `pagoRechazadoLiberaElAsiento` | Se rechaza el pago y otro cliente pide el mismo asiento | El segundo lo consigue |
 | `reintentosSimultaneosDelPagoGeneranUnaSolaCompra` | 10 confirmaciones simultáneas de la misma reserva | 1 sola compra; todas devuelven el mismo id |
 
+Los tests cuentan aparte los rechazos esperados (409) y cualquier otro error: si un pedido falla por quedarse sin
+conexiones, el test falla. Corren con el mismo pool que producción (10 conexiones) aunque lancen 50 hilos.
+
+`DobleVentaHttpConcurrenteTest` repite el caso del Campo **entrando por HTTP** (MockMvc con JWT), como en producción,
+sobre 5 sectores nuevos: 40 clientes simultáneos y capacidad 1 → exactamente un `201` y 39 `409`. Es el test que
+reproduce los dos problemas de la sección 4.3.
+
 Además, `VentasServiceTest.reintentoDePagoNoCobraDosVecesTest` verifica que en un reintento no se llame a la pasarela.
+
+**Con todo el sistema en Docker (PostgreSQL):** 5 rondas de 50 compradores simultáneos por el último lugar de un
+Campo y 50 por el mismo asiento numerado: siempre 1 reserva y el resto `409`.
 
 Para correrlos: `cd ventas-service` y `./mvnw test` (en Windows `.\mvnw test`).
 
@@ -485,3 +504,54 @@ simula. Si Docker no está corriendo, se saltean en vez de fallar.
 | `PreferenciasServiceApplicationTests.soloElClientePuedeUsarPreferenciasYRecomendaciones` | 403 para ORGANIZADOR, ADMIN y PERSONAL_ACCESO |
 | `PreferenciasServiceApplicationTests.endpointInternoExigeCredencialYEsIdempotente` | `/internal/**` exige `X-Internal-Token` |
 | `VentasServiceTest.compraConPagoAprobadoTest` / `reintentoDePagoNoCobraDosVecesTest` | Ventas publica el evento al comprar, y no lo repite en un reintento |
+
+
+---
+
+## 9. Despliegue con Docker
+
+Todo el sistema se levanta con un solo comando desde la raíz del repositorio:
+
+```bash
+docker compose up --build
+```
+
+```mermaid
+graph LR
+    U(["Cliente / Postman"]) -->|":8080"| GW["api-gateway"]
+    subgraph red ["Red interna de docker-compose (los servicios no publican puertos)"]
+        GW --> CAT["catalogo-service"]
+        GW --> VEN["ventas-service"]
+        GW --> PREF["preferencias-service"]
+        GW --- PGG[("db-gateway<br/>postgres:16")]
+        CAT --- PGC[("db-catalogo<br/>postgres:16")]
+        VEN --- PGV[("db-ventas<br/>postgres:16")]
+        PREF --- MON[("db-preferencias<br/>mongo:7")]
+    end
+```
+
+| Contenedor | Imagen | Puerto publicado | Volumen |
+|---|---|---|---|
+| `api-gateway` | `./api-gateway/Dockerfile` | **8080** (único punto de entrada) | — |
+| `catalogo-service` | `./catalogo-service/Dockerfile` | — | — |
+| `ventas-service` | `./ventas-service/Dockerfile` | — | — |
+| `preferencias-service` | `./preferencias-service/Dockerfile` | — | — |
+| `db-gateway`, `db-catalogo`, `db-ventas` | `postgres:16-alpine` | — | uno por base |
+| `db-preferencias` | `mongo:7` | — | `db-preferencias-data` |
+
+Decisiones:
+
+- **Una imagen por microservicio**, con un `Dockerfile` de dos etapas: la primera compila el `.jar` con Maven
+  (y cachea las dependencias en una capa aparte para no bajarlas en cada build) y la segunda solo lleva el JRE y el
+  `.jar`, así la imagen final es más chica y no incluye el código fuente ni Maven.
+- **Una base por microservicio, cada una en su contenedor y con su volumen.** Ningún servicio puede leer la base de
+  otro: solo se comunican por REST.
+- **PostgreSQL en Docker, H2 para desarrollo local.** El código es el mismo; el compose cambia la conexión por variables
+  de entorno (`SPRING_DATASOURCE_URL`, `SPRING_JPA_DATABASE_PLATFORM`, etc.). Los tests siguen usando H2 en memoria.
+- **Las URLs entre servicios son variables** (`CATALOGO_URL`, `VENTAS_URL`, `PREFERENCIAS_URL`, `MONGODB_URI`). Por
+  defecto apuntan a `localhost` y en el compose al nombre del contenedor, que Docker resuelve por DNS interno.
+- **Solo el gateway publica un puerto.** Los microservicios y las bases quedan en la red interna, así nadie puede
+  saltearse el gateway ni la validación del JWT, ni llamar a `/internal/**` desde afuera.
+- **Orden de arranque:** cada servicio espera a que su base esté *healthy* (`pg_isready` / `ping` de Mongo).
+- **Secretos:** `JWT_SECRET` e `INTERNAL_SERVICE_SECRET` se comparten entre los contenedores. El compose trae valores de
+  desarrollo que se pueden reemplazar con un archivo `.env`.

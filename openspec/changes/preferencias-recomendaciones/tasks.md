@@ -18,4 +18,4 @@
 ## 4. Pruebas y documentación
 - [x] 4.1 Pruebas con MongoDB real (Testcontainers) y de seguridad por rol.
 - [x] 4.2 DER, justificación de MongoDB, endpoints, README y Postman.
-- [ ] 4.3 Agregar el servicio y MongoDB al docker-compose (cambio de despliegue).
+- [x] 4.3 Agregar el servicio y MongoDB al docker-compose (cambio de despliegue).

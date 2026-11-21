@@ -6,7 +6,7 @@
 
 ## Arquitectura del Sistema
 
-El sistema está diseñado bajo una arquitectura de microservicios con Spring Boot, API Gateway y una base de datos por servicio: H2 relacional en catálogo y ventas, y MongoDB (NoSQL) en preferencias.
+El sistema está diseñado bajo una arquitectura de microservicios con Spring Boot, API Gateway y una base de datos por servicio: PostgreSQL (H2 en desarrollo local) para el gateway, catálogo y ventas, y MongoDB (NoSQL) para preferencias. Todo se levanta con `docker compose up --build`.
 
 ```mermaid
 graph TD
@@ -20,7 +20,7 @@ graph TD
         VenService -.->|"POST /internal/compras (asíncrono)"| PrefService
     end
 
-    subgraph BasesDatos ["Persistencia H2 Embebida"]
+    subgraph BasesDatos ["Una base por servicio (PostgreSQL y MongoDB en Docker)"]
         CatService --- DBCat["(db_catalogo)"]
         VenService --- DBVen["(db_ventas)"]
         PrefService --- DBPref["(db_preferencias - MongoDB)"]
@@ -37,7 +37,7 @@ graph TD
 
 | Microservicio | Puerto | Responsabilidad Principal |
 |---|---|---|
-| **api-gateway** | `8080` | Punto de entrada único, ruteo y validación de headers |
+| **api-gateway** | `8080` | Punto de entrada único, ruteo y validación del JWT |
 | **catalogo-service** | `8081` | Lugares, Sectores, Eventos y búsqueda multicriterio |
 | **ventas-service** | `8082` | Reservas temporales (10 min), concurrencia, pagos, devoluciones y QR |
 | **preferencias-service** | `8083` | Preferencias de clientes y recomendaciones (MongoDB) |
@@ -46,12 +46,36 @@ graph TD
 
 ## Instrucciones de Ejecución
 
-### Requisitos
+### Opción A: todo el sistema con Docker (recomendado)
+
+Requisito: Docker Desktop abierto. Desde la raíz del repositorio:
+
+```powershell
+docker compose up --build
+```
+
+La primera vez tarda unos minutos porque compila los 4 proyectos y baja las imágenes. Levanta 8 contenedores:
+el gateway, los 3 microservicios, 3 PostgreSQL (gateway, catálogo y ventas) y 1 MongoDB (preferencias).
+Cuando en el log aparece `Started ApiGatewayApplication`, el sistema está listo en **http://localhost:8080**
+(Swagger: http://localhost:8080/swagger-ui.html). Solo el gateway publica un puerto.
+
+```powershell
+docker compose ps          # estado de los contenedores
+docker compose logs -f ventas-service
+docker compose down        # apagar (los datos quedan en los volúmenes)
+docker compose down -v     # apagar y borrar los datos
+```
+
+### Opción B: cada servicio por separado (desarrollo)
+
+Requisitos:
 * Java 17 o superior.
 * Git.
 * Docker (para MongoDB y para las pruebas de preferencias-service).
 
-### Levantar los servicios (en terminales separadas)
+En este modo catálogo, ventas y el gateway usan H2 en archivo (no hace falta PostgreSQL).
+
+#### Levantar los servicios (en terminales separadas)
 
 1. **Catalogo Service:**
 ```powershell
@@ -143,6 +167,7 @@ Los diagramas detallados exigidos por la cátedra se encuentran en el directorio
 * **Diagrama de Secuencia:** Flujo completo de compra, reserva, rechazo y expiración por timeout.
 * **Diagrama Entidad-Relación (DER):** Esquema relacional, referencias lógicas entre microservicios y datos solapados.
 * **Features y User Stories:** [docs/user-stories.md](docs/user-stories.md), con criterios de aceptación.
+* **Despliegue con Docker:** sección 9 de [docs/arquitectura.md](docs/arquitectura.md).
 * **Listado de Endpoints:** [docs/endpoints.md](docs/endpoints.md), con parámetros, códigos de respuesta y ejemplos.
 * **Colección de Postman y Datos de Prueba (Seed Data):** [docs/TicketYa-Entrega1.postman_collection.json](docs/TicketYa-Entrega1.postman_collection.json) (importar en Postman; incluye login JWT, seed data, búsquedas, reservas, compras, devoluciones, reportes y control de acceso).
 

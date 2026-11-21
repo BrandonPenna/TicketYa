@@ -29,13 +29,13 @@ spring:
           routes:
             #Ruta a catalogo-service
             - id: catalogo-service
-              uri: http://localhost:8081
+              uri: ${CATALOGO_URL:http://localhost:8081}
               predicates:
                 - Path=/api/eventos/**,/api/lugares/**
 
             #Ruta a ventas-service
             - id: ventas-service
-              uri: http://localhost:8082
+              uri: ${VENTAS_URL:http://localhost:8082}
               predicates:
                 - Path=/api/reservas/**,/api/compras/**,/api/devoluciones/**,/api/accesos/**,/api/reportes/**
 
@@ -47,14 +47,14 @@ spring:
 
             #Documentación OpenAPI de cada servicio (la usa el Swagger del gateway)
             - id: catalogo-docs
-              uri: http://localhost:8081
+              uri: ${CATALOGO_URL:http://localhost:8081}
               predicates:
                 - Path=/catalogo/v3/api-docs
               filters:
                 - StripPrefix=1
 
             - id: ventas-docs
-              uri: http://localhost:8082
+              uri: ${VENTAS_URL:http://localhost:8082}
               predicates:
                 - Path=/ventas/v3/api-docs
               filters:

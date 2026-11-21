@@ -47,6 +47,8 @@ class VentasServiceTest {
     @Mock private CupoSectorRepository cupoSectorRepository;
     @Mock private CupoSectorInicializador cupoSectorInicializador;
     @Mock private ApplicationEventPublisher eventPublisher;
+    @Mock private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+
 
     @InjectMocks
     private VentasServices ventasService;
