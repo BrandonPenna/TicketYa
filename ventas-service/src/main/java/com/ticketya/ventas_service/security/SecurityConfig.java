@@ -35,7 +35,8 @@ public class SecurityConfig {
 
                         .requestMatchers(
                                 "/api/reservas/**",
-                                "/api/compras/**")
+                                "/api/compras/**",
+                                "/api/fila/**")
                         .hasRole("CLIENTE")
 
                         .requestMatchers(

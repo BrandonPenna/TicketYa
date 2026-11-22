@@ -120,6 +120,11 @@ class ApiGatewayApplicationTests {
 						.contentType(MediaType.APPLICATION_JSON)
 						.content("{}"))
 				.andExpect(status().isForbidden());
+
+		// la fila virtual es solo para compradores
+		mockMvc.perform(post("/api/fila/eventos/1")
+						.header("Authorization", "Bearer " + token))
+				.andExpect(status().isForbidden());
 	}
 
 	@Test
@@ -148,6 +153,14 @@ class ApiGatewayApplicationTests {
 	@Test
 	void preferenciasSinTokenRechazaTest() throws Exception {
 		mockMvc.perform(get("/api/preferencias"))
+				.andExpect(status().isUnauthorized());
+	}
+
+	@Test
+	void notificacionesYFilaVirtualSinTokenRechazaTest() throws Exception {
+		mockMvc.perform(get("/api/notificaciones"))
+				.andExpect(status().isUnauthorized());
+		mockMvc.perform(post("/api/fila/eventos/1"))
 				.andExpect(status().isUnauthorized());
 	}
 

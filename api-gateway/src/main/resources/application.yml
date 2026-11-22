@@ -9,6 +9,12 @@ ticketya:
 spring:
   application:
     name: api-gateway
+  # Timeouts del gateway hacia los microservicios: si uno está caído o colgado se responde 503 rápido
+  # (ver ServicioCaidoHandler) en vez de dejar al cliente esperando.
+  http:
+    clients:
+      connect-timeout: 2s
+      read-timeout: 15s
   datasource:
     url: jdbc:h2:file:./data/db_gateway
     driverClassName: org.h2.Driver
@@ -37,13 +43,19 @@ spring:
             - id: ventas-service
               uri: ${VENTAS_URL:http://localhost:8082}
               predicates:
-                - Path=/api/reservas/**,/api/compras/**,/api/devoluciones/**,/api/accesos/**,/api/reportes/**
+                - Path=/api/reservas/**,/api/compras/**,/api/devoluciones/**,/api/accesos/**,/api/reportes/**,/api/fila/**
 
             #Ruta a preferencias-service (MongoDB)
             - id: preferencias-service
               uri: ${PREFERENCIAS_URL:http://localhost:8083}
               predicates:
                 - Path=/api/preferencias/**,/api/recomendaciones/**
+
+            #Ruta a notificaciones-service
+            - id: notificaciones-service
+              uri: ${NOTIFICACIONES_URL:http://localhost:8084}
+              predicates:
+                - Path=/api/notificaciones/**
 
             #Documentación OpenAPI de cada servicio (la usa el Swagger del gateway)
             - id: catalogo-docs
@@ -67,7 +79,14 @@ spring:
               filters:
                 - StripPrefix=1
 
-#Swagger con los tres servicios en http://localhost:8080/swagger-ui.html
+            - id: notificaciones-docs
+              uri: ${NOTIFICACIONES_URL:http://localhost:8084}
+              predicates:
+                - Path=/notificaciones/v3/api-docs
+              filters:
+                - StripPrefix=1
+
+#Swagger con los cuatro servicios en http://localhost:8080/swagger-ui.html
 springdoc:
   swagger-ui:
     urls:
@@ -77,3 +96,5 @@ springdoc:
         url: /ventas/v3/api-docs
       - name: preferencias-service
         url: /preferencias/v3/api-docs
+      - name: notificaciones-service
+        url: /notificaciones/v3/api-docs

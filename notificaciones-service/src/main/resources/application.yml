@@ -1,0 +1,30 @@
+server:
+  port: 8084
+
+spring:
+  application:
+    name: notificaciones-service
+  datasource:
+    url: jdbc:h2:file:./data/db_notificaciones;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    driverClassName: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    database-platform: org.hibernate.dialect.H2Dialect
+    hibernate:
+      ddl-auto: update
+
+ticketya:
+  preferencias:
+    url: ${PREFERENCIAS_URL:http://localhost:8083}
+  ventas:
+    url: ${VENTAS_URL:http://localhost:8082}
+  servicios:
+    timeout-ms: 2000
+  notificaciones:
+    # Para probar la resiliencia de quien llama: porcentaje de pedidos que responden 503 a propósito
+    porcentaje-fallas: ${NOTIFICACIONES_PORCENTAJE_FALLAS:0}
+  security:
+    jwt-secret: ${JWT_SECRET:change-this-in-production-change-this-in-production}
+  internal:
+    secret: ${INTERNAL_SERVICE_SECRET:change-this-internal-secret}

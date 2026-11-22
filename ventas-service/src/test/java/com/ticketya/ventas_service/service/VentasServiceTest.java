@@ -14,6 +14,8 @@ import com.ticketya.ventas_service.dto.ValidarQrResponseDTO;
 import com.ticketya.ventas_service.model.*;
 import com.ticketya.ventas_service.repository.*;
 import org.junit.jupiter.api.Test;
+import com.ticketya.ventas_service.client.PasarelaPagosClient;
+import com.ticketya.ventas_service.resiliencia.ServicioExternoNoDisponibleException;
 import org.springframework.context.ApplicationEventPublisher;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -41,13 +43,14 @@ class VentasServiceTest {
     @Mock private ReservaRepository reservaRepository;
     @Mock private EntradaRepository entradaRepository;
     @Mock private CompraRepository compraRepository;
-    @Mock private PasarelaPagosMockService pasarelaPagosMockService;
+    @Mock private PasarelaPagosClient pasarelaPagosMockService;
     @Mock private CatalogoClient catalogoClient;
     @Mock private DevolucionRepository devolucionRepository;
     @Mock private CupoSectorRepository cupoSectorRepository;
     @Mock private CupoSectorInicializador cupoSectorInicializador;
     @Mock private ApplicationEventPublisher eventPublisher;
     @Mock private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+    @Mock private com.ticketya.ventas_service.fila.FilaVirtualService filaVirtual;
 
 
     @InjectMocks
@@ -66,7 +69,7 @@ class VentasServiceTest {
 
         when(reservaRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(reserva));
         when(pasarelaPagosMockService.procesarPago(
-                eq("cliente-1"), any(BigDecimal.class), eq("TARJETA_CREDITO")))
+                eq("cliente-1"), any(BigDecimal.class), eq("TARJETA_CREDITO"), eq("reserva-1")))
                 .thenReturn("PAY-123");
         when(compraRepository.save(any(Compra.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
@@ -82,6 +85,33 @@ class VentasServiceTest {
         // Se avisa la compra a preferencias-service (historial para recomendaciones)
         verify(eventPublisher).publishEvent(argThat((Object e) -> e instanceof com.ticketya.ventas_service.event.CompraConfirmadaEvent c
                 && "cliente-1".equals(c.clienteId())));
+        // Libera su turno de la fila virtual para el siguiente
+        verify(filaVirtual).liberarTurno(reserva.getEventoId(), "cliente-1");
+    }
+
+    // Si la pasarela no responde (caída, timeout o circuit breaker abierto) se responde 503 y NO se liberan los lugares:
+    // no sabemos si se cobró, así que la reserva sigue vigente para que el cliente reintente.
+    @Test
+    void pasarelaNoDisponibleMantieneLaReservaTest() {
+        Reserva reserva = crearReservaVigente("cliente-1");
+        Entrada entrada = reserva.getEntradas().get(0);
+
+        ConfirmarCompraDTO dto = new ConfirmarCompraDTO();
+        dto.setReservaId(1L);
+        dto.setMedioPago("TARJETA_CREDITO");
+
+        when(reservaRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(reserva));
+        when(pasarelaPagosMockService.procesarPago(any(), any(), any(), any()))
+                .thenThrow(new ServicioExternoNoDisponibleException("timeout"));
+
+        ResponseStatusException error = assertThrows(ResponseStatusException.class,
+                () -> ventasService.confirmarCompra(dto, "cliente-1"));
+
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.getStatusCode());
+        assertEquals(EstadoReserva.PENDIENTE, reserva.getEstado());
+        assertEquals(EstadoEntrada.RESERVADA, entrada.getEstado());
+        verify(compraRepository, never()).save(any());
+        verifyNoInteractions(eventPublisher);
     }
 
     // Verifica que un pago rechazado produzca un error 402, cancele la reserva y sus entradas,
@@ -97,7 +127,7 @@ class VentasServiceTest {
 
         when(reservaRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(reserva));
         when(pasarelaPagosMockService.procesarPago(
-                eq("cliente-1"), any(BigDecimal.class), eq("RECHAZAR")))
+                eq("cliente-1"), any(BigDecimal.class), eq("RECHAZAR"), eq("reserva-1")))
                 .thenReturn(null);
 
         ResponseStatusException error = assertThrows(
@@ -186,7 +216,7 @@ class VentasServiceTest {
         when(devolucionRepository.findByIdForUpdate(10L))
                 .thenReturn(Optional.of(devolucion));
         when(pasarelaPagosMockService.procesarReintegro(
-                "PAY-123", entrada.getPrecio()))
+                eq("PAY-123"), eq(entrada.getPrecio()), any()))
                 .thenReturn("REF-456");
         when(devolucionRepository.save(any(Devolucion.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
@@ -237,7 +267,7 @@ class VentasServiceTest {
                 .thenReturn(List.of());
         when(entradaRepository.findByEventoIdAndEstado(2L, EstadoEntrada.VENDIDA))
                 .thenReturn(List.of(vendida));
-        when(pasarelaPagosMockService.procesarReintegro("PAY-9", vendida.getPrecio()))
+        when(pasarelaPagosMockService.procesarReintegro(eq("PAY-9"), eq(vendida.getPrecio()), any()))
                 .thenReturn("REF-1");
 
         CancelacionEventoResultadoDTO resultado = ventasService.cancelarEvento(2L);
@@ -266,7 +296,7 @@ class VentasServiceTest {
         when(devolucionRepository.findByEntrada_EventoIdAndEstado(2L, EstadoDevolucion.SOLICITADA))
                 .thenReturn(List.of(solicitada));
         when(entradaRepository.findByEventoIdAndEstado(2L, EstadoEntrada.VENDIDA)).thenReturn(List.of(vendida));
-        when(pasarelaPagosMockService.procesarReintegro(any(), any())).thenReturn("REF-2");
+        when(pasarelaPagosMockService.procesarReintegro(any(), any(), any())).thenReturn("REF-2");
 
         ventasService.cancelarEvento(2L);
 
@@ -294,6 +324,50 @@ class VentasServiceTest {
 
         assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
         verifyNoInteractions(reservaRepository, entradaRepository);
+    }
+
+    // Req. 6: en un evento de alta demanda no se puede reservar sin turno de la fila virtual
+    @Test
+    void reservaEnEventoDeAltaDemandaSinTurnoTest() {
+        EventoCatalogoDTO evento = new EventoCatalogoDTO();
+        evento.setFechaHora(LocalDateTime.now().plusDays(10));
+        evento.setEstado("PUBLICADO");
+        evento.setAltaDemanda(true);
+        when(catalogoClient.obtenerEvento(2L)).thenReturn(evento);
+        when(filaVirtual.estaHabilitado(2L, "cliente-1")).thenReturn(false);
+
+        ReservaCreateDTO dto = new ReservaCreateDTO();
+        dto.setEventoId(2L);
+        dto.setSectorId(3L);
+        dto.setEsNumerado(true);
+        dto.setAsientos(List.of(new AsientoPedidoDTO()));
+
+        ResponseStatusException error = assertThrows(ResponseStatusException.class,
+                () -> ventasService.crearReservaTemporal(dto, "cliente-1"));
+
+        assertEquals(HttpStatus.FORBIDDEN, error.getStatusCode());
+        verifyNoInteractions(reservaRepository, entradaRepository, transactionTemplate);
+    }
+
+    // Con turno vigente la reserva sigue su curso normal
+    @Test
+    void reservaEnEventoDeAltaDemandaConTurnoTest() {
+        EventoCatalogoDTO evento = new EventoCatalogoDTO();
+        evento.setFechaHora(LocalDateTime.now().plusDays(10));
+        evento.setEstado("PUBLICADO");
+        evento.setAltaDemanda(true);
+        when(catalogoClient.obtenerEvento(2L)).thenReturn(evento);
+        when(filaVirtual.estaHabilitado(2L, "cliente-1")).thenReturn(true);
+
+        ReservaCreateDTO dto = new ReservaCreateDTO();
+        dto.setEventoId(2L);
+        dto.setSectorId(3L);
+        dto.setEsNumerado(true);
+        dto.setAsientos(List.of(new AsientoPedidoDTO()));
+
+        ventasService.crearReservaTemporal(dto, "cliente-1");
+
+        verify(transactionTemplate).execute(any());
     }
 
     // Crea una reserva pendiente, vigente y con una entrada para usar como datos de prueba.

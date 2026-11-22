@@ -12,6 +12,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -29,6 +30,7 @@ class EventoServiceCancelacionTest {
     @Mock private LugarRepository lugarRepository;
     @Mock private SectorRepository sectorRepository;
     @Mock private VentasClient ventasClient;
+    @Mock private ApplicationEventPublisher eventPublisher;
 
     @InjectMocks
     private EventoService eventoService;
@@ -95,6 +97,8 @@ class EventoServiceCancelacionTest {
 
         assertEquals(EstadoEvento.SUSPENDIDO, eventoService.suspenderEvento(1L).getEstado());
         assertEquals(EstadoEvento.PUBLICADO, eventoService.reactivarEvento(1L).getEstado());
+        // cada cambio genera un aviso a los compradores, con su propia clave de idempotencia
+        verify(eventPublisher, times(2)).publishEvent(any(com.ticketya.catalogo.event.EventoModificadoEvent.class));
     }
 
     @Test

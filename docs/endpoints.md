@@ -117,9 +117,13 @@ Request: `Authorization: Bearer <token de ORGANIZADOR>`
   "participantes": ["Banda A"],
   "fechaHora": "2026-12-15T20:00:00",
   "lugarId": 1,
-  "precios": [ { "sectorId": 1, "precio": 15000 } ]
+  "precios": [ { "sectorId": 1, "precio": 15000 } ],
+  "altaDemanda": false
 }
 ```
+`altaDemanda` es opcional (por defecto `false`). Si es `true`, para reservar hay que pasar antes por la fila virtual
+(`/api/fila/eventos/{id}`).
+
 Response `201`:
 ```json
 {
@@ -161,15 +165,19 @@ Response `200` (página de Spring Data):
 
 | Método | Ruta | Parámetros | Respuestas |
 |---|---|---|---|
-| POST | `/api/reservas` | `CLIENTE`; body `ReservaCreateDTO` | 201, 400, 401, 403, 409 |
+| POST | `/api/reservas` | `CLIENTE`; body `ReservaCreateDTO`. En eventos de alta demanda exige turno de la fila (si no, 403) | 201, 400, 401, 403, 404, 409, 503 |
 | GET | `/api/reservas` | `CLIENTE`; lista sus reservas | 200, 401, 403 |
-| POST | `/api/compras/confirmar` | `CLIENTE`; body `ConfirmarCompraDTO` | 200, 401, 402, 403, 404, 409 |
+| POST | `/api/compras/confirmar` | `CLIENTE`; body `ConfirmarCompraDTO` | 200, 401, 402, 403, 404, 409, 503 (pasarela caída, la reserva sigue vigente) |
 | GET | `/api/compras` | `CLIENTE`; lista sus compras | 200, 401, 403 |
 | POST | `/api/devoluciones/entradas/{entradaId}` | `CLIENTE`; body `SolicitudDevolucionDTO` | 201, 401, 403, 404, 409 |
 | PUT | `/api/devoluciones/{devolucionId}/resolver` | `ADMIN`; body `ResolverDevolucionDTO` | 200, 400, 401, 403, 404, 409 |
 | POST | `/api/accesos/validar-qr` | `PERSONAL_ACCESO` o `ADMIN` | 200, 400, 401, 403, 404, 409 |
 | GET | `/api/reportes/eventos/{eventoId}` | `ORGANIZADOR` dueño o `ADMIN` | 200, 401, 403, 404 |
+| POST | `/api/fila/eventos/{eventoId}` | `CLIENTE`; entra a la fila virtual (conserva el lugar si ya estaba) | 200, 401, 403, 404, 409, 503 |
+| GET | `/api/fila/eventos/{eventoId}` | `CLIENTE`; su estado en la fila | 200, 401, 403, 503 |
+| DELETE | `/api/fila/eventos/{eventoId}` | `CLIENTE`; sale de la fila | 204, 401, 403, 503 |
 | POST | `/internal/eventos/{eventoId}/cancelacion` | Interno; requiere `X-Internal-Token`; no pasa por Gateway | 200, 401 |
+| GET | `/internal/eventos/{eventoId}/compradores` | Interno (lo llama notificaciones); ids de clientes con entradas vigentes | 200, 401 |
 
 ### Crear reserva - `POST /api/reservas`
 
@@ -238,6 +246,20 @@ Request: `Authorization: Bearer <token de ADMIN>`
 ```
 Response `200`: la devolución con `"estado": "APROBADA"`, `"transaccionReintegroId": "REF-F0A225C8"` y la entrada en `DEVUELTA`.
 
+### Fila virtual - `POST /api/fila/eventos/{eventoId}` y `GET /api/fila/eventos/{eventoId}`
+
+Request: `Authorization: Bearer <token de CLIENTE>`, sin body. Response `200` mientras espera:
+```json
+{ "eventoId": 1, "estado": "EN_ESPERA", "posicion": 1532, "totalEnEspera": 4210, "esperaEstimadaSegundos": 155, "turnoVenceEn": null }
+```
+Cuando le toca (el front repite el `GET` cada pocos segundos):
+```json
+{ "eventoId": 1, "estado": "HABILITADO", "posicion": null, "totalEnEspera": null, "esperaEstimadaSegundos": null, "turnoVenceEn": "2026-12-01T21:10:00" }
+```
+Otros estados: `NO_REQUIERE_FILA` (el evento no es de alta demanda: se reserva directo) y `FUERA_DE_FILA`.
+Reservar sin turno en un evento de alta demanda devuelve `403`:
+`{ "detail": "Este evento tiene fila virtual: entrá con POST /api/fila/eventos/1 y esperá tu turno para reservar." }`
+
 ### Cancelación interna - `POST /internal/eventos/{eventoId}/cancelacion`
 
 La llama `catalogo-service` al cancelar un evento con `X-Internal-Token`, cuyo valor
@@ -303,3 +325,30 @@ Lo envía `ventas-service` cuando se confirma una compra, sin pasar por el Gatew
 { "clienteId": "cliente-1", "eventoId": 1, "fechaCompra": "2026-11-21T10:34:02" }
 ```
 Response `201` `{ "registrada": true }`, o `200` `{ "registrada": false }` si ese cliente ya tenía ese evento en su historial.
+
+---
+
+## notificaciones-service (puerto 8084)
+
+| Método | Ruta | Parámetros | Respuestas |
+|---|---|---|---|
+| GET | `/api/notificaciones` | Cualquier rol autenticado; devuelve solo las propias, de la más nueva a la más vieja | 200, 401 |
+| POST | `/internal/notificaciones` | Interno (ventas); aviso a una lista de usuarios; idempotente por `claveIdempotencia` | 202, 400, 401 |
+| POST | `/internal/eventos-publicados` | Interno (catálogo); avisa a los fans de los participantes en la ciudad del evento | 202, 400, 401, 503 |
+| POST | `/internal/eventos-modificados` | Interno (catálogo); avisa a los compradores del evento | 202, 400, 401, 503 |
+
+### Ver mis notificaciones - `GET /api/notificaciones`
+
+Request: `Authorization: Bearer <token>`. Response `200`:
+```json
+[
+  { "id": 3, "destinatarioId": "cliente-1", "tipo": "EVENTO_MODIFICADO", "titulo": "Cambio en Recital de Prueba",
+    "mensaje": "El evento \"Recital de Prueba\" fue suspendido temporalmente. Tus entradas siguen siendo válidas: te avisaremos cuando se reactive.",
+    "eventoId": 1, "claveIdempotencia": "suspendido-1-1764000000000:cliente-1", "fechaEnvio": "2026-11-22T18:03:00" },
+  { "id": 1, "destinatarioId": "cliente-1", "tipo": "COMPRA_CONFIRMADA", "titulo": "Compra confirmada",
+    "mensaje": "Tu compra #1 de 2 entradas por $30000.00 fue confirmada. Tus códigos QR están en Mis compras.",
+    "eventoId": 1, "claveIdempotencia": "compra-1:cliente-1", "fechaEnvio": "2026-11-22T18:01:00" }
+]
+```
+Tipos: `COMPRA_CONFIRMADA`, `EVENTO_CANCELADO`, `EVENTO_MODIFICADO` y `ARTISTA_FAVORITO`.
+

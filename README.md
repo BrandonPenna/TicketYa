@@ -6,7 +6,7 @@
 
 ## Arquitectura del Sistema
 
-El sistema está diseñado bajo una arquitectura de microservicios con Spring Boot, API Gateway y una base de datos por servicio: PostgreSQL (H2 en desarrollo local) para el gateway, catálogo y ventas, y MongoDB (NoSQL) para preferencias. Todo se levanta con `docker compose up --build`.
+El sistema está diseñado bajo una arquitectura de microservicios con Spring Boot, API Gateway y una base de datos por servicio: PostgreSQL (H2 en desarrollo local) para el gateway, catálogo, ventas y notificaciones, MongoDB (NoSQL) para preferencias y Redis para la fila virtual de los eventos de alta demanda. Todo se levanta con `docker compose up --build`.
 
 ```mermaid
 graph TD
@@ -14,20 +14,25 @@ graph TD
 
     subgraph RedInterna ["Red Interna de Microservicios"]
         Gateway -->|"/api/eventos/**, /api/lugares/**"| CatService["catalogo-service (puerto 8081)"]
-        Gateway -->|"/api/reservas/**, /api/compras/**, /api/devoluciones/**"| VenService["ventas-service (puerto 8082)"]
+        Gateway -->|"/api/reservas/**, /api/compras/**, /api/devoluciones/**, /api/fila/**"| VenService["ventas-service (puerto 8082)"]
         Gateway -->|"/api/preferencias/**, /api/recomendaciones/**"| PrefService["preferencias-service (puerto 8083)"]
         CatService -.->|"POST /internal/eventos/{id}/cancelacion"| VenService
         VenService -.->|"POST /internal/compras (asíncrono)"| PrefService
+        Gateway -->|"/api/notificaciones/**"| NotService["notificaciones-service (puerto 8084)"]
+        VenService -.->|"avisos (asíncrono)"| NotService
+        CatService -.->|"avisos (asíncrono)"| NotService
     end
 
     subgraph BasesDatos ["Una base por servicio (PostgreSQL y MongoDB en Docker)"]
         CatService --- DBCat["(db_catalogo)"]
         VenService --- DBVen["(db_ventas)"]
         PrefService --- DBPref["(db_preferencias - MongoDB)"]
+        NotService --- DBNot["(db_notificaciones)"]
+        VenService --- Redis["(fila virtual - Redis)"]
     end
 
     subgraph Externos ["Servicios Externos Simulados"]
-        VenService -->|Mock| Pasarela["pasarela de pagos Mock"]
+        VenService -->|"Mock (timeout, reintentos, circuit breaker)"| Pasarela["pasarela de pagos Mock"]
     end
 ```
 
@@ -39,8 +44,9 @@ graph TD
 |---|---|---|
 | **api-gateway** | `8080` | Punto de entrada único, ruteo y validación del JWT |
 | **catalogo-service** | `8081` | Lugares, Sectores, Eventos y búsqueda multicriterio |
-| **ventas-service** | `8082` | Reservas temporales (10 min), concurrencia, pagos, devoluciones y QR |
+| **ventas-service** | `8082` | Reservas temporales (10 min), concurrencia, pagos, devoluciones, QR y fila virtual (Redis) |
 | **preferencias-service** | `8083` | Preferencias de clientes y recomendaciones (MongoDB) |
+| **notificaciones-service** | `8084` | Avisos por email y push (simulados): compra, cancelación, cambios y artista favorito |
 
 ---
 
@@ -54,8 +60,9 @@ Requisito: Docker Desktop abierto. Desde la raíz del repositorio:
 docker compose up --build
 ```
 
-La primera vez tarda unos minutos porque compila los 4 proyectos y baja las imágenes. Levanta 8 contenedores:
-el gateway, los 3 microservicios, 3 PostgreSQL (gateway, catálogo y ventas) y 1 MongoDB (preferencias).
+La primera vez tarda unos minutos porque compila los 5 proyectos y baja las imágenes. Levanta 11 contenedores:
+el gateway, los 4 microservicios, 4 PostgreSQL (gateway, catálogo, ventas y notificaciones), 1 MongoDB (preferencias)
+y 1 Redis (fila virtual).
 Cuando en el log aparece `Started ApiGatewayApplication`, el sistema está listo en **http://localhost:8080**
 (Swagger: http://localhost:8080/swagger-ui.html). Solo el gateway publica un puerto.
 
@@ -101,7 +108,18 @@ cd preferencias-service
 .\mvnw spring-boot:run
 ```
 
-5. **API Gateway:**
+5. **Redis** (fila virtual de ventas, solo para eventos de alta demanda):
+```powershell
+docker run -d --name ticketya-redis -p 6379:6379 redis:7-alpine
+```
+
+6. **Notificaciones Service:**
+```powershell
+cd notificaciones-service
+.\mvnw spring-boot:run
+```
+
+7. **API Gateway:**
 ```powershell
 cd api-gateway
 .\mvnw spring-boot:run
@@ -168,8 +186,9 @@ Los diagramas detallados exigidos por la cátedra se encuentran en el directorio
 * **Diagrama Entidad-Relación (DER):** Esquema relacional, referencias lógicas entre microservicios y datos solapados.
 * **Features y User Stories:** [docs/user-stories.md](docs/user-stories.md), con criterios de aceptación.
 * **Despliegue con Docker:** sección 9 de [docs/arquitectura.md](docs/arquitectura.md).
+* **Resiliencia (timeouts, reintentos, circuit breaker y fallback), notificaciones y fila virtual:** secciones 10, 11 y 12 de [docs/arquitectura.md](docs/arquitectura.md).
 * **Listado de Endpoints:** [docs/endpoints.md](docs/endpoints.md), con parámetros, códigos de respuesta y ejemplos.
 * **Colección de Postman y Datos de Prueba (Seed Data):** [docs/TicketYa-Entrega1.postman_collection.json](docs/TicketYa-Entrega1.postman_collection.json) (importar en Postman; incluye login JWT, seed data, búsquedas, reservas, compras, devoluciones, reportes y control de acceso).
 
 ### Documentación OpenAPI (Swagger)
-Con los servicios levantados, entrar a **http://localhost:8080/swagger-ui.html** y elegir `catalogo-service` o `ventas-service` arriba a la derecha.
+Con los servicios levantados, entrar a **http://localhost:8080/swagger-ui.html** y elegir el servicio (`catalogo-service`, `ventas-service`, `preferencias-service` o `notificaciones-service`) arriba a la derecha.

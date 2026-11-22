@@ -1,4 +1,4 @@
-# Levanta TicketYa completo: 3 PostgreSQL + 1 MongoDB + 3 microservicios + API Gateway.
+# Levanta TicketYa completo: 4 PostgreSQL + 1 MongoDB + 1 Redis + 4 microservicios + API Gateway.
 #   docker compose up --build
 # Entrada única: http://localhost:8080 (Swagger en http://localhost:8080/swagger-ui.html)
 
@@ -64,6 +64,25 @@ services:
       timeout: 5s
       retries: 20
 
+  db-notificaciones:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: db_notificaciones
+      POSTGRES_USER: ticketya
+      POSTGRES_PASSWORD: ticketya
+    volumes:
+      - db-notificaciones-data:/var/lib/postgresql/data
+
+  # Fila virtual de eventos de alta demanda (la usa ventas-service). No necesita persistir: si se reinicia,
+  # la fila se vuelve a armar con los que entren.
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   # ---------------- Microservicios (no publican puertos: se entra solo por el gateway) ----------------
 
   catalogo-service:
@@ -72,6 +91,7 @@ services:
       <<: [*secretos, *jpa-postgres]
       SPRING_DATASOURCE_URL: jdbc:postgresql://db-catalogo:5432/db_catalogo
       VENTAS_URL: http://ventas-service:8082
+      NOTIFICACIONES_URL: http://notificaciones-service:8084
     depends_on:
       db-catalogo:
         condition: service_healthy
@@ -83,8 +103,12 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://db-ventas:5432/db_ventas
       CATALOGO_URL: http://catalogo-service:8081
       PREFERENCIAS_URL: http://preferencias-service:8083
+      NOTIFICACIONES_URL: http://notificaciones-service:8084
+      REDIS_HOST: redis
     depends_on:
       db-ventas:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   preferencias-service:
@@ -95,6 +119,19 @@ services:
       CATALOGO_URL: http://catalogo-service:8081
     depends_on:
       db-preferencias:
+        condition: service_healthy
+
+  notificaciones-service:
+    build: ./notificaciones-service
+    environment:
+      <<: [*secretos, *jpa-postgres]
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db-notificaciones:5432/db_notificaciones
+      PREFERENCIAS_URL: http://preferencias-service:8083
+      VENTAS_URL: http://ventas-service:8082
+      # Poner por ejemplo 50 para simular un servicio inestable y ver los reintentos en los logs de ventas
+      NOTIFICACIONES_PORCENTAJE_FALLAS: ${NOTIFICACIONES_PORCENTAJE_FALLAS:-0}
+    depends_on:
+      db-notificaciones:
         condition: service_healthy
 
   # ---------------- Punto de entrada único ----------------
@@ -109,6 +146,7 @@ services:
       CATALOGO_URL: http://catalogo-service:8081
       VENTAS_URL: http://ventas-service:8082
       PREFERENCIAS_URL: http://preferencias-service:8083
+      NOTIFICACIONES_URL: http://notificaciones-service:8084
     depends_on:
       db-gateway:
         condition: service_healthy
@@ -118,9 +156,12 @@ services:
         condition: service_started
       preferencias-service:
         condition: service_started
+      notificaciones-service:
+        condition: service_started
 
 volumes:
   db-gateway-data:
   db-catalogo-data:
   db-ventas-data:
   db-preferencias-data:
+  db-notificaciones-data:

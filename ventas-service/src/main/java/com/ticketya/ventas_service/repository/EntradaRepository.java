@@ -29,6 +29,10 @@ public interface EntradaRepository extends JpaRepository<Entrada, Long> {
 
     List<Entrada> findByEventoId(Long eventoId);
 
+    @Query("SELECT DISTINCT e.reserva.clienteId FROM Entrada e WHERE e.eventoId = :eventoId " +
+            "AND e.estado = com.ticketya.ventas_service.model.EstadoEntrada.VENDIDA")
+    List<String> clientesConEntradaVendida(@Param("eventoId") Long eventoId);
+
     // Entradas que ocupan lugar en un sector (RESERVADAS o VENDIDAS)
     @Query("SELECT e FROM Entrada e WHERE e.eventoId = :eventoId AND e.sectorId = :sectorId " +
             "AND e.estado IN :estadosActivos")

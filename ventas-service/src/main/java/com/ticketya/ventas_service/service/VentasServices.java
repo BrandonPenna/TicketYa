@@ -1,7 +1,12 @@
 package com.ticketya.ventas_service.service;
 
+import com.ticketya.ventas_service.client.PasarelaPagosClient;
+import com.ticketya.ventas_service.resiliencia.ServicioExternoNoDisponibleException;
+
 import com.ticketya.ventas_service.config.TrazabilidadHttpFilter;
 import com.ticketya.ventas_service.event.CompraConfirmadaEvent;
+import com.ticketya.ventas_service.event.EventoCanceladoEvent;
+import com.ticketya.ventas_service.fila.FilaVirtualService;
 import org.slf4j.MDC;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -55,13 +60,14 @@ public class VentasServices {
     private final ReservaRepository reservaRepository;
     private final EntradaRepository entradaRepository;
     private final CompraRepository compraRepository;
-    private final PasarelaPagosMockService pasarelaPagosMockService;
+    private final PasarelaPagosClient pasarelaPagos;
     private final CatalogoClient catalogoClient;
     private final DevolucionRepository devolucionRepository;
     private final CupoSectorRepository cupoSectorRepository;
     private final CupoSectorInicializador cupoSectorInicializador;
     private final ApplicationEventPublisher eventPublisher;
     private final TransactionTemplate transactionTemplate;
+    private final FilaVirtualService filaVirtual;
 
     // 1. Crear reserva temporal por 10 minutos.
     // Evita la doble venta con reglas en la base de datos (funcionan aunque haya varias instancias):
@@ -82,6 +88,12 @@ public class VentasServices {
         // Solo se puede reservar si el evento está publicado (no suspendido ni cancelado)
         if (evento.getEstado() != null && !"PUBLICADO".equals(evento.getEstado())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "El evento no está disponible para la venta");
+        }
+        // Req. 6: en un evento de alta demanda solo reserva quien tiene turno en la fila virtual
+        if (Boolean.TRUE.equals(evento.getAltaDemanda()) && !filaVirtual.estaHabilitado(dto.getEventoId(), clienteId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Este evento tiene fila virtual: entrá con POST /api/fila/eventos/" + dto.getEventoId()
+                            + " y esperá tu turno para reservar.");
         }
         if (Boolean.FALSE.equals(dto.getEsNumerado())) {
             if (dto.getCapacidadMaximaSector() == null) {
@@ -184,7 +196,20 @@ public class VentasServices {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
         // Llamar a la pasarela de pagos simulada (Mock)
-        String transaccionId = pasarelaPagosMockService.procesarPago(clienteId, montoTotal, dto.getMedioPago());
+        // Pasa por PasarelaPagosClient: timeout, reintentos y circuit breaker. La clave de idempotencia es la reserva,
+        // así ni nuestros reintentos ni los del cliente pueden cobrar dos veces la misma reserva.
+        String transaccionId;
+        try {
+            transaccionId = pasarelaPagos.procesarPago(clienteId, montoTotal, dto.getMedioPago(), "reserva-" + reserva.getId());
+        } catch (ServicioExternoNoDisponibleException e) {
+            // Fallback: NO sabemos si se cobró, así que no liberamos los lugares ni cancelamos la reserva.
+            // El cliente puede reintentar mientras la reserva siga vigente; si ya se había cobrado, la pasarela
+            // devuelve la misma transacción.
+            log.warn("[PAGO_NO_DISPONIBLE] reservaId={} clienteId={} causa={}", reserva.getId(), clienteId, e.getMessage());
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "La pasarela de pagos no está disponible. Tu reserva sigue vigente hasta "
+                            + reserva.getFechaExpiracion().toLocalTime().withNano(0) + ": volvé a intentar el pago.");
+        }
         // Si el pago es rechazado, se liberan los lugares y se devuelve 402 Payment Required
         if (transaccionId == null) {
             reserva.setEstado(EstadoReserva.CANCELADA);
@@ -211,11 +236,14 @@ public class VentasServices {
         }
         reservaRepository.save(reserva);
         Compra guardada = compraRepository.save(compra);
+        filaVirtual.liberarTurno(reserva.getEventoId(), clienteId); // su lugar en la fila pasa al siguiente
 
-        // Avisa a preferencias-service para el historial de recomendaciones. Se envía después del commit
-        // y en otro hilo (ver HistorialComprasListener), así una falla allá no afecta la compra.
+        // Avisa a preferencias-service (historial para recomendaciones) y a notificaciones-service (email/push
+        // al cliente). Se envía después del commit y en otro hilo (ver HistorialComprasListener y
+        // NotificacionesListener), así una falla en esos servicios no afecta la compra.
         eventPublisher.publishEvent(new CompraConfirmadaEvent(
                 guardada.getId(), clienteId, guardada.getEventoId(), guardada.getFechaCompra(),
+                guardada.getEntradas().size(), guardada.getMontoTotal(),
                 MDC.get(TrazabilidadHttpFilter.CORRELATION_ID_MDC_KEY)));
         return guardada;
     }
@@ -321,10 +349,8 @@ public class VentasServices {
                 throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo obtener la compra asociada a la entrada");
             }
 
-            String reintegroId = pasarelaPagosMockService.procesarReintegro(
-                compra.getTransaccionExternaId(),
-                entrada.getPrecio()
-            );
+            String reintegroId = solicitarReintegro(compra.getTransaccionExternaId(), entrada.getPrecio(),
+                    "devolucion-" + devolucion.getId());
 
             devolucion.setTransaccionReintegroId(reintegroId);
             liberarLugar(entrada, EstadoEntrada.DEVUELTA);
@@ -357,10 +383,8 @@ public class VentasServices {
         List<Entrada> vendidas = entradaRepository.findByEventoIdAndEstado(eventoId, EstadoEntrada.VENDIDA);
         for (Entrada entrada : vendidas) {
             String clienteId = entrada.getReserva().getClienteId();
-            String reintegroId = pasarelaPagosMockService.procesarReintegro(
-                entrada.getCompra().getTransaccionExternaId(),
-                entrada.getPrecio()
-            );
+            String reintegroId = solicitarReintegro(entrada.getCompra().getTransaccionExternaId(), entrada.getPrecio(),
+                    "entrada-" + entrada.getId());
 
             Devolucion devolucion = solicitadasPorEntrada.getOrDefault(entrada.getId(), Devolucion.builder()
                     .entrada(entrada)
@@ -378,12 +402,20 @@ public class VentasServices {
             compradores.add(clienteId);
         }
 
-        for (String clienteId : compradores) {
-            log.info("[NOTIFICACION] a={} : El evento {} fue cancelado. Se inició el reintegro de tus entradas.",
-                    clienteId, eventoId);
+        // El aviso a los compradores sale después del commit y en otro hilo (NotificacionesListener):
+        // si notificaciones-service está caído, la cancelación y los reintegros no se deshacen.
+        if (!compradores.isEmpty()) {
+            eventPublisher.publishEvent(new EventoCanceladoEvent(eventoId, List.copyOf(compradores),
+                    MDC.get(TrazabilidadHttpFilter.CORRELATION_ID_MDC_KEY)));
         }
 
         return new CancelacionEventoResultadoDTO(eventoId, pendientes.size(), vendidas.size(), compradores.size());
+    }
+
+    /** Clientes con al menos una entrada vigente para el evento (los usa notificaciones-service). */
+    @Transactional(readOnly = true)
+    public List<String> compradoresDelEvento(Long eventoId) {
+        return entradaRepository.clientesConEntradaVendida(eventoId);
     }
 
     // 6. Control de acceso con código QR en el ingreso al evento (Req. 8 / US-18)
@@ -539,5 +571,17 @@ public class VentasServices {
                 .recaudacionTotal(recaudacionTotal)
                 .sectores(reportesSectores)
                 .build();
+    }
+
+    // Reintegro a través de la pasarela (con resiliencia). Si no responde, se corta la operación con 503 y no se
+    // guarda nada (rollback): se puede reintentar sin riesgo porque la clave de idempotencia evita reintegrar dos veces.
+    private String solicitarReintegro(String transaccionExternaId, BigDecimal monto, String claveIdempotencia) {
+        try {
+            return pasarelaPagos.procesarReintegro(transaccionExternaId, monto, claveIdempotencia);
+        } catch (ServicioExternoNoDisponibleException e) {
+            log.warn("[REINTEGRO_NO_DISPONIBLE] clave={} causa={}", claveIdempotencia, e.getMessage());
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "La pasarela de pagos no está disponible para el reintegro. Probá de nuevo en unos minutos.");
+        }
     }
 }

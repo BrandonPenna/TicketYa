@@ -8,11 +8,16 @@ graph TD
 
     subgraph RedInterna ["Red Interna de Microservicios"]
         Gateway -->|"/api/eventos/**<br/>/api/lugares/**"| CatService["catalogo-service<br/>(puerto 8081)"]
-        Gateway -->|"/api/reservas/**<br/>/api/compras/**<br/>/api/devoluciones/**<br/>/api/accesos/**<br/>/api/reportes/**"| VenService["ventas-service<br/>(puerto 8082)"]
+        Gateway -->|"/api/reservas/**<br/>/api/compras/**<br/>/api/devoluciones/**<br/>/api/accesos/**<br/>/api/reportes/**<br/>/api/fila/**"| VenService["ventas-service<br/>(puerto 8082)"]
         Gateway -->|"/api/preferencias/**<br/>/api/recomendaciones/**"| PrefService["preferencias-service<br/>(puerto 8083)"]
         CatService -.->|"POST /internal/eventos/{id}/cancelacion<br/>X-Internal-Token"| VenService
         VenService -.->|"POST /internal/compras (asíncrono)<br/>X-Internal-Token"| PrefService
         PrefService -->|"GET /api/eventos"| CatService
+        Gateway -->|"/api/notificaciones/**"| NotService["notificaciones-service<br/>(puerto 8084)"]
+        VenService -.->|"POST /internal/notificaciones (asíncrono)"| NotService
+        CatService -.->|"POST /internal/eventos-publicados<br/>/internal/eventos-modificados (asíncrono)"| NotService
+        NotService -->|"GET /internal/preferencias/interesados"| PrefService
+        NotService -->|"GET /internal/eventos/{id}/compradores"| VenService
     end
 
     subgraph BasesDatos ["Persistencia: una base por microservicio, cada una en su contenedor"]
@@ -20,10 +25,13 @@ graph TD
         CatService --- DBCat["(db_catalogo<br/>PostgreSQL)"]
         VenService --- DBVen["(db_ventas<br/>PostgreSQL)"]
         PrefService --- DBPref["(db_preferencias<br/>MongoDB)"]
+        NotService --- DBNot["(db_notificaciones<br/>PostgreSQL)"]
+        VenService --- Redis["(Fila virtual<br/>Redis)"]
     end
 
     subgraph Externos ["Servicios Externos Simulados"]
-        VenService -->|"Mock"| Pasarela["Pasarela de Pagos"]
+        VenService -->|"Mock con timeout, reintentos<br/>y circuit breaker"| Pasarela["Pasarela de Pagos"]
+        NotService -->|"Simulado (log)"| Email["Email / Push"]
     end
 ```
 
@@ -347,7 +355,7 @@ sequenceDiagram
         Pagos-->>Ven: REF-xxxx
         Ven->>Ven: Devolución APROBADA + entrada REINTEGRADA_POR_CANCELACION
     end
-    Ven->>Ven: Notificación a cada comprador (log en la Entrega 1)
+    Ven-->>Ven: Después del commit: aviso EVENTO_CANCELADO a notificaciones-service (asíncrono, ver sección 11)
     Ven-->>Cat: 200 {reservasCanceladas, entradasReintegradas, clientesNotificados}
     deactivate Ven
     alt ventas respondió OK
@@ -523,6 +531,9 @@ graph LR
         GW --> CAT["catalogo-service"]
         GW --> VEN["ventas-service"]
         GW --> PREF["preferencias-service"]
+        GW --> NOT["notificaciones-service"]
+        VEN --- RED[("redis<br/>redis:7")]
+        NOT --- PGN[("db-notificaciones<br/>postgres:16")]
         GW --- PGG[("db-gateway<br/>postgres:16")]
         CAT --- PGC[("db-catalogo<br/>postgres:16")]
         VEN --- PGV[("db-ventas<br/>postgres:16")]
@@ -536,7 +547,9 @@ graph LR
 | `catalogo-service` | `./catalogo-service/Dockerfile` | — | — |
 | `ventas-service` | `./ventas-service/Dockerfile` | — | — |
 | `preferencias-service` | `./preferencias-service/Dockerfile` | — | — |
-| `db-gateway`, `db-catalogo`, `db-ventas` | `postgres:16-alpine` | — | uno por base |
+| `notificaciones-service` | `./notificaciones-service/Dockerfile` | — | — |
+| `db-gateway`, `db-catalogo`, `db-ventas`, `db-notificaciones` | `postgres:16-alpine` | — | uno por base |
+| `redis` | `redis:7-alpine` | — | — (la fila no necesita sobrevivir a un reinicio) |
 | `db-preferencias` | `mongo:7` | — | `db-preferencias-data` |
 
 Decisiones:
@@ -548,10 +561,146 @@ Decisiones:
   otro: solo se comunican por REST.
 - **PostgreSQL en Docker, H2 para desarrollo local.** El código es el mismo; el compose cambia la conexión por variables
   de entorno (`SPRING_DATASOURCE_URL`, `SPRING_JPA_DATABASE_PLATFORM`, etc.). Los tests siguen usando H2 en memoria.
-- **Las URLs entre servicios son variables** (`CATALOGO_URL`, `VENTAS_URL`, `PREFERENCIAS_URL`, `MONGODB_URI`). Por
+- **Las URLs entre servicios son variables** (`CATALOGO_URL`, `VENTAS_URL`, `PREFERENCIAS_URL`, `NOTIFICACIONES_URL`, `MONGODB_URI`, `REDIS_HOST`). Por
   defecto apuntan a `localhost` y en el compose al nombre del contenedor, que Docker resuelve por DNS interno.
 - **Solo el gateway publica un puerto.** Los microservicios y las bases quedan en la red interna, así nadie puede
   saltearse el gateway ni la validación del JWT, ni llamar a `/internal/**` desde afuera.
 - **Orden de arranque:** cada servicio espera a que su base esté *healthy* (`pg_isready` / `ping` de Mongo).
 - **Secretos:** `JWT_SECRET` e `INTERNAL_SERVICE_SECRET` se comparten entre los contenedores. El compose trae valores de
   desarrollo que se pueden reemplazar con un archivo `.env`.
+
+---
+
+## 10. Resiliencia ante fallas de servicios externos
+
+El enunciado pide reintentos, timeouts y fallback para la pasarela de pagos y las notificaciones. Se usa
+**Resilience4j** (librería, sin configuración mágica) envuelta en una clase propia, `LlamadaResiliente`, que aplica
+los tres mecanismos en este orden:
+
+```
+Retry( CircuitBreaker( TimeLimiter( llamada ) ) )
+```
+
+| Mecanismo | Qué hace | Por qué |
+|---|---|---|
+| **Timeout** (`TimeLimiter`) | Corta la llamada si tarda más de N ms y la cuenta como falla | Un servicio colgado no deja hilos ni conexiones a la base esperando |
+| **Circuit breaker** | Si en las últimas 10 llamadas falla el 50% o más, se "abre" y durante un tiempo rechaza al instante sin llamar | No seguimos esperando timeouts contra algo que sabemos caído, y le damos aire para recuperarse |
+| **Reintentos con backoff exponencial** | Reintenta las fallas transitorias (200 ms, 400 ms, ...). No reintenta si el circuito está abierto ni si el error es del pedido (4xx) | Las fallas de red suelen durar poco |
+
+| Servicio | Timeout | Intentos | Circuito abierto | Fallback |
+|---|---|---|---|---|
+| Pasarela de pagos (ventas) | 2 s | 3 | 15 s | **503** y la reserva sigue vigente hasta su vencimiento: el cliente vuelve a pagar más tarde. No se liberan los lugares porque no sabemos si se cobró |
+| Notificaciones (ventas y catálogo) | 2-3 s | 3 | 30 s | El aviso se guarda en `notificaciones_pendientes` (ventas) y una tarea lo reenvía cada minuto. La compra nunca se deshace |
+| Catálogo (desde ventas) | 3 s | — | — | 503 con un mensaje claro (antes un 404 de catálogo terminaba en 401) |
+| Cualquier microservicio (desde el gateway) | conexión 2 s, respuesta 15 s | — | — | 503 en formato ProblemDetail (`ServicioCaidoHandler`), antes era un 500 |
+
+**Reintentar un cobro es seguro gracias a las claves de idempotencia.** Cada llamada a la pasarela lleva una clave
+(`reserva-{id}`, `devolucion-{id}`, `entrada-{id}`). Si un intento cobró pero la respuesta se perdió, el reintento
+recibe la misma transacción en lugar de cobrar otra vez. Lo mismo con las notificaciones (`compra-{id}`,
+`cancelado-{eventoId}`, ...): notificaciones-service guarda la clave con un UNIQUE y descarta los repetidos.
+
+**Fallas simuladas** para la demo: `ticketya.pasarela.porcentaje-fallas` y `latencia-ms` en ventas, y
+`NOTIFICACIONES_PORCENTAJE_FALLAS` en el compose. También se puede frenar un contenedor
+(`docker compose stop notificaciones-service`): las compras siguen respondiendo en ~30 ms y en el log de ventas se ve
+`[REINTENTO]`, `[CIRCUIT_BREAKER] CLOSED to OPEN`, `[NOTIFICACION_PENDIENTE]` y, al volver a levantarlo,
+`[NOTIFICACION_REENVIADA]`.
+
+Pruebas: `PasarelaPagosClientTest` (reintento, rechazo sin reintento, timeout, circuito que se abre, idempotencia),
+`NotificacionesClientTest` (contra un servidor HTTP de prueba: reintenta 503, no reintenta 400, circuito abierto),
+`NotificacionesListenerTest` (aviso pendiente y reenvío) y `VentasServiceTest.pasarelaNoDisponibleMantieneLaReservaTest`.
+
+---
+
+## 11. Notificaciones (Req. 11)
+
+Nuevo microservicio **notificaciones-service** (puerto 8084, PostgreSQL propio). Envía (simula) email y push y guarda
+cada aviso para que el usuario lo vea en `GET /api/notificaciones`.
+
+| Aviso | Quién lo dispara | A quién llega |
+|---|---|---|
+| `COMPRA_CONFIRMADA` | ventas, al confirmar el pago | al comprador |
+| `EVENTO_CANCELADO` | ventas, al procesar la cancelación | a cada cliente al que se le reintegró |
+| `EVENTO_MODIFICADO` | catálogo, al suspender o reactivar | notificaciones le pide a ventas los compradores (`/internal/eventos/{id}/compradores`) |
+| `ARTISTA_FAVORITO` | catálogo, al publicar | notificaciones le pide a preferencias los clientes que siguen a algún participante **y viven en la ciudad del lugar** |
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Org as Organizador
+    participant Cat as catalogo-service
+    participant Not as notificaciones-service
+    participant Pref as preferencias-service
+    Org->>Cat: PUT /api/eventos/{id}/publicar
+    Cat->>Cat: Evento → PUBLICADO (commit)
+    Cat-->>Org: 200 OK (no espera a notificaciones)
+    Cat-)Not: POST /internal/eventos-publicados (otro hilo, con reintentos)
+    Not->>Pref: GET /internal/preferencias/interesados?artista=...&ciudad=...
+    Pref-->>Not: [clienteId, ...]
+    Not->>Not: Guarda un aviso por cliente (clave única) y lo "envía" ([EMAIL] / [PUSH] en el log)
+```
+
+Decisiones:
+
+- **Asíncrono y después del commit** (`@TransactionalEventListener(AFTER_COMMIT)` + `@Async`). El aviso sale solo si
+  la operación quedó guardada, y ni la compra ni la publicación esperan a notificaciones.
+- **Las dependencias apuntan hacia notificaciones** y no al revés: ventas y catálogo le avisan qué pasó, y
+  notificaciones resuelve a quién avisar consultando a preferencias o a ventas. Si esa consulta falla responde 503 y
+  quien llamó reintenta (no se manda una lista vacía, que se confundiría con "no hay a quién avisar").
+- **Idempotente por destinatario:** clave `{aviso}:{cliente}` con UNIQUE. Los reintentos no duplican avisos.
+- **Simplificación:** el envío real (SendGrid, Firebase) se reemplaza por un log. En producción la comunicación
+  asíncrona iría por un broker de mensajes (RabbitMQ/Kafka) en lugar de REST + reintentos + tabla de pendientes.
+
+Pruebas: `NotificacionesIntegracionTest` (compra, reintento sin duplicar, fans de la ciudad, compradores, 503 si
+preferencias no responde, seguridad).
+
+---
+
+## 12. Fila virtual para eventos de alta demanda (Req. 6)
+
+Un evento se marca de alta demanda al crearlo (`"altaDemanda": true`). Para esos eventos **solo puede reservar quien
+tiene turno** en la fila virtual; el resto recibe 403 con la indicación de entrar a la fila.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Cliente
+    participant Ven as ventas-service
+    participant R as Redis
+    C->>Ven: POST /api/fila/eventos/{id}
+    Ven->>R: ZADD NX fila:{id}:espera (orden de llegada)
+    Ven-->>C: EN_ESPERA, posición 1532, espera estimada 155 s
+    loop cada 5 s (tarea programada)
+        Ven->>R: quita turnos vencidos y hace ZPOPMIN de la próxima tanda
+        Ven->>R: ZADD fila:{id}:turnos (cliente → vence en 10 min)
+    end
+    C->>Ven: GET /api/fila/eventos/{id} (el front consulta cada pocos segundos)
+    Ven-->>C: HABILITADO hasta las 21:10
+    C->>Ven: POST /api/reservas → se verifica el turno → 201
+    C->>Ven: POST /api/compras/confirmar → 200 y se libera el turno para el siguiente
+```
+
+| Parámetro (`ticketya.fila.*`) | Valor | Significado |
+|---|---|---|
+| `tanda` | 50 | clientes que pasan por ciclo |
+| `intervalo-ms` | 5000 | cada cuánto pasa una tanda |
+| `turno-minutos` | 10 | tiempo para reservar una vez habilitado |
+| `max-habilitados` | 200 | tope de clientes con turno a la vez |
+
+Decisiones:
+
+- **Por qué Redis:** la fila tiene que ser la misma para todas las instancias de ventas-service (si se escala
+  horizontalmente). Redis tiene estructuras ordenadas (ZSET) con operaciones atómicas y muy rápidas: `ZADD NX` hace que
+  entrar dos veces no te mande al final, y `ZPOPMIN` garantiza que dos instancias nunca habiliten al mismo cliente.
+- **Carga acotada sobre la base:** aunque haya miles esperando, nunca hay más de `max-habilitados` clientes con turno,
+  así que la base de ventas (con su bloqueo contra la doble venta) recibe una cantidad controlada de reservas.
+- **Turnos que vencen:** si un habilitado no compra, su turno vence y libera el lugar. Al confirmar la compra se libera
+  enseguida.
+- **Si Redis se cae, la fila responde 503** en lugar de dejar pasar a todos: para un evento de alta demanda es
+  preferible frenar la venta unos segundos que perder el control de la carga. Los eventos normales no usan Redis.
+- **Simplificaciones:** el cliente consulta su estado por polling (no WebSocket); la espera estimada es aproximada
+  (tandas × intervalo); y el gateway no limita pedidos por IP (rate limiting), que sería el complemento natural.
+
+Pruebas: `FilaVirtualRedisTest` contra un **Redis real** con Testcontainers (orden de llegada, tandas, tope de
+habilitados, una fila por evento, 1000 entradas simultáneas sin duplicados; se saltea si no hay Docker) y
+`VentasServiceTest.reservaEnEventoDeAltaDemandaSinTurnoTest` / `ConTurnoTest`.
+

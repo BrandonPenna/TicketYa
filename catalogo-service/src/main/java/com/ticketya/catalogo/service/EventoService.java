@@ -8,7 +8,10 @@ import com.ticketya.catalogo.repository.EventoRepository;
 import com.ticketya.catalogo.repository.LugarRepository;
 import com.ticketya.catalogo.repository.SectorRepository;
 import com.ticketya.catalogo.specification.EventoSpecification;
+import com.ticketya.catalogo.event.EventoModificadoEvent;
+import com.ticketya.catalogo.event.EventoPublicadoEvent;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -25,6 +28,7 @@ public class EventoService {
     private final LugarRepository lugarRepository;
     private final SectorRepository sectorRepository;
     private final VentasClient ventasClient;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Transactional
     public Evento crearEventoBorrador(EventoCreateDTO dto, String organizadorId) {
@@ -40,6 +44,7 @@ public class EventoService {
                 .fechaHora(dto.getFechaHora())
                 .lugar(lugar)
                 .estado(EstadoEvento.BORRADOR)
+                .altaDemanda(Boolean.TRUE.equals(dto.getAltaDemanda()))
                 .build();
 
         if (dto.getPrecios() != null) {
@@ -73,7 +78,12 @@ public class EventoService {
         }
 
         evento.setEstado(EstadoEvento.PUBLICADO);
-        return eventoRepository.save(evento);
+        Evento publicado = eventoRepository.save(evento);
+        // Req. 11: avisar a los fans de los participantes que viven en la ciudad del evento (después del commit)
+        eventPublisher.publishEvent(new EventoPublicadoEvent(publicado.getId(), publicado.getNombre(),
+                publicado.getLugar() != null ? publicado.getLugar().getCiudad() : null, publicado.getFechaHora(),
+                java.util.List.copyOf(publicado.getParticipantes()), correlationId()));
+        return publicado;
     }
 
     // Cancela el evento y pide a ventas el reintegro de las entradas
@@ -106,7 +116,10 @@ public class EventoService {
         }
 
         evento.setEstado(EstadoEvento.SUSPENDIDO);
-        return eventoRepository.save(evento);
+        Evento suspendido = eventoRepository.save(evento);
+        avisarCambio(suspendido, "suspendido", "El evento \"" + suspendido.getNombre()
+                + "\" fue suspendido temporalmente. Tus entradas siguen siendo válidas: te avisaremos cuando se reactive.");
+        return suspendido;
     }
 
     // Vuelve a publicar un evento suspendido (solo admin)
@@ -119,7 +132,10 @@ public class EventoService {
         }
 
         evento.setEstado(EstadoEvento.PUBLICADO);
-        return eventoRepository.save(evento);
+        Evento reactivado = eventoRepository.save(evento);
+        avisarCambio(reactivado, "reactivado", "El evento \"" + reactivado.getNombre()
+                + "\" volvió a estar activo para el " + reactivado.getFechaHora() + ". Tus entradas siguen siendo válidas.");
+        return reactivado;
     }
 
     // Búsqueda con orden por fecha, precio o relevancia
@@ -138,4 +154,18 @@ public class EventoService {
         return eventoRepository.findById(id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Evento no encontrado con ID: " + id));
     }
-}
+
+    // Req. 11 "cambio de un evento": notificaciones avisa a quienes tienen entradas (los consulta a ventas)
+    private void avisarCambio(Evento evento, String cambio, String detalle) {
+        eventPublisher.publishEvent(new EventoModificadoEvent(evento.getId(), evento.getNombre(), detalle,
+                cambio + "-" + evento.getId() + "-" + System.currentTimeMillis(), correlationId()));
+    }
+
+    private static String correlationId() {
+        var attrs = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof org.springframework.web.context.request.ServletRequestAttributes sra) {
+            return sra.getRequest().getHeader("X-Correlation-Id");
+        }
+        return null;
+    }
+}

@@ -25,6 +25,12 @@ spring:
 ticketya:
   ventas:
     url: ${VENTAS_URL:http://localhost:8082}
+  notificaciones:
+    url: ${NOTIFICACIONES_URL:http://localhost:8084}
+    timeout-ms: 3000
+    intentos: 3
+    espera-reintento-ms: 500
+    circuito-abierto-ms: 30000
   security:
     jwt-secret: ${JWT_SECRET:change-this-in-production-change-this-in-production}
   internal:

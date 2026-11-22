@@ -1,5 +1,6 @@
 package com.ticketya.ventas_service.event;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 /**
@@ -12,5 +13,7 @@ public record CompraConfirmadaEvent(
         String clienteId,
         Long eventoId,
         LocalDateTime fechaCompra,
+        int cantidadEntradas,
+        BigDecimal montoTotal,
         String correlationId) {
 }

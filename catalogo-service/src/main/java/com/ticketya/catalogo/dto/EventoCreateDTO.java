@@ -22,4 +22,7 @@ public class EventoCreateDTO {
     private Long lugarId;
     @Schema(description = "Precio de cada sector del lugar")
     private List<PrecioSectorDTO> precios;
-}
+
+    @Schema(description = "true si se espera mucha demanda: para reservar hay que pasar por la fila virtual (Req. 6). Por defecto false")
+    private Boolean altaDemanda;
+}

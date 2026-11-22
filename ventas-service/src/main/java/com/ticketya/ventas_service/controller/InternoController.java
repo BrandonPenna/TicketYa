@@ -10,6 +10,8 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.List;
+
 @Tag(name = "Interno", description = "Endpoints entre servicios. No se exponen por el gateway")
 @RestController
 @RequestMapping("/internal")
@@ -27,5 +29,13 @@ public class InternoController {
     @PostMapping("/eventos/{eventoId}/cancelacion")
     public ResponseEntity<CancelacionEventoResultadoDTO> cancelarEvento(@PathVariable Long eventoId) {
         return ResponseEntity.ok(ventasService.cancelarEvento(eventoId));
+    }
+
+    // Compradores de un evento (lo llama notificaciones-service para avisar un cambio) - GET /internal/eventos/{eventoId}/compradores
+    @Operation(summary = "Compradores de un evento",
+            description = "Ids de los clientes con al menos una entrada vendida y vigente para el evento.")
+    @GetMapping("/eventos/{eventoId}/compradores")
+    public ResponseEntity<List<String>> compradores(@PathVariable Long eventoId) {
+        return ResponseEntity.ok(ventasService.compradoresDelEvento(eventoId));
     }
 }
