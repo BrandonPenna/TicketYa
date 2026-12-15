@@ -1,6 +1,33 @@
 # TicketYa - Plataforma de Venta de Entradas (TUDAI - UNICEN)
 
+![Java](https://img.shields.io/badge/Java-17-orange) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1-6DB33F) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-H2-336791) ![MongoDB](https://img.shields.io/badge/MongoDB-NoSQL-47A248) ![Redis](https://img.shields.io/badge/Redis-fila%20virtual-DC382D) ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED)
+
 **Trabajo Práctico de Arquitectura Web (2026) - Entrega 2 (evolución del core)**
+
+Backend de una plataforma de venta de entradas para eventos, construido con **microservicios en Java y Spring Boot**. Un API Gateway con autenticación JWT enruta a 4 servicios (catálogo, ventas, preferencias y notificaciones), cada uno con su propia base de datos. Todo el sistema se levanta con un solo `docker compose up --build`.
+
+## Qué resuelve
+
+- **Catálogo de eventos:** lugares, sectores y eventos, con búsqueda por filtros combinados (JPA Specifications).
+- **Reservas y compras:** reserva temporal de 10 minutos y prevención de doble venta con bloqueo pesimista, probada con tests de concurrencia.
+- **Pagos con resiliencia:** pasarela de pagos simulada con timeout, reintentos, circuit breaker y fallback (Resilience4j).
+- **Fila virtual en Redis** para eventos de alta demanda.
+- **Devoluciones, cancelación de eventos con reintegro, reportes para organizadores y control de acceso por QR.**
+- **Preferencias y recomendaciones** de eventos guardadas en MongoDB.
+- **Notificaciones** asíncronas (email y push simulados) por compra, cancelación, cambios y artista favorito.
+- **Seguridad:** login con JWT, 4 roles (cliente, organizador, admin y personal de acceso) y credencial aparte para las llamadas internas entre servicios.
+
+## Stack
+
+| Área | Tecnologías |
+|---|---|
+| Lenguaje y framework | Java 17, Spring Boot 4, Spring Web MVC, Spring Cloud Gateway |
+| Persistencia | Spring Data JPA, PostgreSQL (H2 en desarrollo), MongoDB, Redis |
+| Seguridad | Spring Security, JWT (jjwt), BCrypt |
+| Resiliencia | Resilience4j (circuit breaker, retry, time limiter) |
+| Documentación | Swagger / OpenAPI (springdoc), colección de Postman |
+| Tests | JUnit, Spring Boot Test, Testcontainers |
+| Infraestructura | Docker, Docker Compose, Maven |
 
 ---
 
@@ -192,3 +219,14 @@ Los diagramas detallados exigidos por la cátedra se encuentran en el directorio
 
 ### Documentación OpenAPI (Swagger)
 Con los servicios levantados, entrar a **http://localhost:8080/swagger-ui.html** y elegir el servicio (`catalogo-service`, `ventas-service`, `preferencias-service` o `notificaciones-service`) arriba a la derecha.
+
+---
+
+## Tests
+
+Cada servicio tiene sus tests (JUnit y Spring Boot Test), entre ellos tests de concurrencia contra la doble venta, de la fila virtual con Redis y de la integración con notificaciones. Los que usan MongoDB o Redis levantan un contenedor con Testcontainers, así que necesitan Docker abierto (sin Docker, el test de Redis se saltea).
+
+```powershell
+cd ventas-service
+.\mvnw test
+```
